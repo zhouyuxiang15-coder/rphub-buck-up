@@ -35,7 +35,7 @@ document.addEventListener('DOMContentLoaded', () => {
   $('bk').onclick = async () => {
     showError(''); $('status').textContent = '正在备份…';
     const r = await send({ cmd: 'backup' });
-    if (r && r.ok) $('status').textContent = `完成：${r.count} 条 → ${r.name}（${r.folder || '下载文件夹'}`;
+    if (r && r.ok) $('status').textContent = `完成：${r.count} 条 → ${r.name}（${r.folder || '下载文件夹'}）`;
     refresh();
   };
   $('rs').onclick = async () => {
