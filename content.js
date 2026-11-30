@@ -1,0 +1,733 @@
+(() => {
+  'use strict';
+  if (window.__rphVaultLoaded) return;
+  window.__rphVaultLoaded = true;
+
+  const HANDLE_DB = 'RPHubBackupHandles';
+  const HANDLE_STORE = 'h';
+  const MAIN_DB = 'RPHubDB';
+  const MAIN_STORE = 'store';
+  const PANEL_ID = 'rph-vault-panel';
+  const AUTO_KEY = 'rph_vault_auto';
+  const AUTO_MS = 30 * 60 * 1000;
+  const KEEP = 3;                       // 备份轮转：保留最近 3 份
+  const SCOPED_NAMES = ['chat', 'classic_memories', 'branches'];
+  const BACKUP_RE = /^RPHub-\d{8}-\d{6}\.jsonl$/;
+
+  // ---------- generic IndexedDB helpers ----------
+  const openDb = (name, version, onUpgrade) => new Promise((resolve, reject) => {
+    const req = version == null ? indexedDB.open(name) : indexedDB.open(name, version);
+    if (onUpgrade) req.onupgradeneeded = () => onUpgrade(req.result, req.transaction);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('open failed'));
+    req.onblocked = () => reject(new Error('数据库被其他标签页占用，请关闭其他 RP-Hub 页面后重试'));
+  });
+
+  const txDone = (tx) => new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('transaction failed'));
+    tx.onabort = () => reject(tx.error || new Error('transaction aborted'));
+  });
+
+  const getVal = (db, key) => new Promise((resolve, reject) => {
+    const r = db.transaction(MAIN_STORE, 'readonly').objectStore(MAIN_STORE).get(key);
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error || new Error('读取失败: ' + key));
+  });
+
+  const putVal = (db, key, value) => new Promise((resolve, reject) => {
+    const tx = db.transaction(MAIN_STORE, 'readwrite');
+    tx.objectStore(MAIN_STORE).put(value, key);
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error || new Error('写入失败: ' + key));
+  });
+
+  const delVal = (db, key) => new Promise((resolve, reject) => {
+    const tx = db.transaction(MAIN_STORE, 'readwrite');
+    tx.objectStore(MAIN_STORE).delete(key);
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error || new Error('删除失败: ' + key));
+  });
+
+  // ---------- directory handle persistence ----------
+  const openHandleDb = () => openDb(HANDLE_DB, 1, (db) => {
+    if (!db.objectStoreNames.contains(HANDLE_STORE)) db.createObjectStore(HANDLE_STORE);
+  });
+
+  async function getDirHandle() {
+    const db = await openHandleDb();
+    try {
+      return await new Promise((resolve) => {
+        const q = db.transaction(HANDLE_STORE, 'readonly').objectStore(HANDLE_STORE).get('dir');
+        q.onsuccess = () => resolve(q.result || null);
+        q.onerror = () => resolve(null);
+      });
+    } finally { db.close(); }
+  }
+
+  async function setDirHandle(handle) {
+    const db = await openHandleDb();
+    try {
+      const tx = db.transaction(HANDLE_STORE, 'readwrite');
+      tx.objectStore(HANDLE_STORE).put(handle, 'dir');
+      await txDone(tx);
+    } finally { db.close(); }
+  }
+
+  async function ensurePermission(handle, mode = 'readwrite', needGesture = true) {
+    let perm = await handle.queryPermission({ mode });
+    if (perm === 'granted') return true;
+    if (!needGesture) return false;
+    perm = await handle.requestPermission({ mode });
+    return perm === 'granted';
+  }
+
+  // ---------- data read / write ----------
+  async function countRecords() {
+    const db = await openDb(MAIN_DB);
+    try {
+      const names = Array.from(db.objectStoreNames);
+      if (!names.length) return 0;
+      const tx = db.transaction(names, 'readonly');
+      const promises = names.map((name) => new Promise((resolve) => {
+        const r = tx.objectStore(name).count();
+        r.onsuccess = () => resolve(r.result || 0);
+        r.onerror = () => resolve(0);
+      }));
+      const counts = await Promise.all(promises);
+      await txDone(tx).catch(() => {});
+      return counts.reduce((a, b) => a + b, 0);
+    } finally { db.close(); }
+  }
+
+  const pad = (n) => String(n).padStart(2, '0');
+  function stamp() {
+    const d = new Date();
+    return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  }
+
+  async function collectLines() {
+    const db = await openDb(MAIN_DB);
+    const parts = [];
+    let count = 0;
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(MAIN_STORE, 'readonly');
+        const req = tx.objectStore(MAIN_STORE).openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) return resolve();
+          try {
+            parts.push(JSON.stringify([cursor.key, cursor.value]), '\n');
+            count++;
+            cursor.continue();
+          } catch (e) { reject(e); }
+        };
+        req.onerror = () => reject(req.error || new Error('读取失败'));
+      });
+    } finally { db.close(); }
+    return { parts, count };
+  }
+
+  async function writeLinesToHandle(dirHandle, parts, name) {
+    const fh = await dirHandle.getFileHandle(name, { create: true });
+    const writable = await fh.createWritable();
+    try {
+      for (const part of parts) await writable.write(part);
+    } finally { await writable.close(); }
+  }
+
+  async function listBackupFiles(dirHandle) {
+    const files = [];
+    for await (const [name, handle] of dirHandle.entries()) {
+      if (BACKUP_RE.test(name) || /^RPHub-cold-/.test(name)) {
+        let size = 0;
+        try { size = (await handle.getFile()).size; } catch (_) { }
+        files.push({ name, handle, size });
+      }
+    }
+    return files.sort((a, b) => a.name > b.name ? -1 : a.name < b.name ? 1 : 0);
+  }
+
+  async function rotateBackups(dirHandle) {
+    const files = (await listBackupFiles(dirHandle)).filter(f => BACKUP_RE.test(f.name));
+    const removed = [];
+    for (const f of files.slice(KEEP)) {
+      try { await dirHandle.removeEntry(f.name); removed.push(f.name); } catch (_) { }
+    }
+    return removed;
+  }
+
+  async function backupToFolder({ silent = false } = {}) {
+    const dir = await getDirHandle();
+    if (!dir) {
+      if (silent) return { ok: false, msg: '尚未设置备份文件夹' };
+      const picked = await window.showDirectoryPicker({ mode: 'readwrite' });
+      await setDirHandle(picked);
+      return backupToFolder({ silent });
+    }
+    if (!(await ensurePermission(dir, 'readwrite', !silent))) {
+      return { ok: false, msg: '文件夹权限被拒绝，请点“设置文件夹”重新授权' };
+    }
+    const { parts, count } = await collectLines();
+    const name = `RPHub-${stamp()}.jsonl`;
+    await writeLinesToHandle(dir, parts, name);
+    const removed = await rotateBackups(dir);
+    return { ok: true, count, name, folder: dir.name, removed };
+  }
+
+  async function backupToDownload() {
+    const { parts, count } = await collectLines();
+    const blob = new Blob(parts, { type: 'application/x-ndjson' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `RPHub-${stamp()}.jsonl`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    return { ok: true, count };
+  }
+
+  async function restoreFromFolder() {
+    const dir = await getDirHandle();
+    if (!dir) return { ok: false, msg: '请先点“设置文件夹”' };
+    if (!(await ensurePermission(dir, 'read', true))) return { ok: false, msg: '文件夹权限被拒绝' };
+
+    let latest = null;
+    for await (const [name, handle] of dir.entries()) {
+      if (BACKUP_RE.test(name) && (!latest || name > latest.name)) latest = { name, handle };
+    }
+    if (!latest) return { ok: false, msg: '文件夹里没有 RPHub-*.jsonl 备份' };
+
+    return await restoreFromFileHandle(latest.handle, latest.name);
+  }
+
+  async function restoreFromFileHandle(fileHandle, label) {
+    const file = await fileHandle.getFile();
+    const db = await openDb(MAIN_DB, 1, (d) => {
+      if (!d.objectStoreNames.contains(MAIN_STORE)) d.createObjectStore(MAIN_STORE);
+    });
+    const reader = file.stream().getReader();
+    const decoder = new TextDecoder('utf-8');
+    let parts = [], ok = 0, failed = 0;
+    try {
+      const commitLine = async (line) => {
+        try {
+          if (!line.trim()) return;
+          const [k, v] = JSON.parse(line);
+          await putVal(db, k, v);
+          ok++;
+        } catch (e) { failed++; }
+      };
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const text = decoder.decode(value, { stream: true });
+        let start = 0, idx;
+        while ((idx = text.indexOf('\n', start)) >= 0) {
+          parts.push(text.slice(start, idx));
+          await commitLine(parts.join(''));
+          parts = [];
+          start = idx + 1;
+        }
+        if (start < text.length) parts.push(text.slice(start));
+      }
+      await commitLine(decoder.decode() + parts.join(''));
+    } finally { db.close(); }
+    return { ok: true, count: ok, failed, label: label || file.name };
+  }
+
+  // ---------- roles / chats ----------
+  function safeName(s) {
+    return String(s || '').replace(/[\\/:*?"<>|\r\n]/g, '_').slice(0, 24);
+  }
+
+  const idxOf = (chars, uuid) => Array.isArray(chars) ? chars.findIndex(c => c && c.uuid === uuid) : -1;
+
+  async function listRoles() {
+    const db = await openDb(MAIN_DB);
+    const roles = [];
+    try {
+      const chars = await getVal(db, 'rp_hub_characters');
+      if (!Array.isArray(chars)) return roles;
+      const last = await getVal(db, 'last_active_char');
+      for (let i = 0; i < chars.length; i++) {
+        const c = chars[i] || {};
+        let messages = 0;
+        let branches = 0;
+        if (c.uuid) {
+          const chat = await getVal(db, 'rp_hub_chat_' + c.uuid);
+          if (Array.isArray(chat)) messages = chat.length;
+          const br = await getVal(db, 'rp_hub_branches_' + c.uuid);
+          if (br && Array.isArray(br.branches)) {
+            for (const b of br.branches) {
+              if (!b || b.id === 'main') continue;
+              branches++;
+              const bc = await getVal(db, `rp_hub_chat_${c.uuid}__branch__${b.id}`);
+              if (Array.isArray(bc)) messages += bc.length;
+            }
+          }
+        }
+        roles.push({ index: i, uuid: c.uuid || '', name: c.name || '(未命名)', messages, branches, active: i === last });
+      }
+    } finally { db.close(); }
+    return roles;
+  }
+
+  async function currentRole() {
+    const roles = await listRoles();
+    return roles.find(r => r.active) || null;
+  }
+
+  async function scopeIdsFor(db, uuid) {
+    const ids = [uuid];
+    const br = await getVal(db, 'rp_hub_branches_' + uuid);
+    if (br && Array.isArray(br.branches)) {
+      for (const b of br.branches) {
+        if (b && b.id && b.id !== 'main') ids.push(`${uuid}__branch__${b.id}`);
+      }
+    }
+    return ids;
+  }
+
+  // 裁剪聊天：先强制全量备份，再把每个 scope 的 chat 截到最近 keepN 条
+  async function trimChat(uuid, keepN) {
+    if (!uuid) throw new Error('没有有效的角色 uuid');
+    if (!Number.isInteger(keepN) || keepN < 1) throw new Error('保留条数必须是正整数');
+    const dir = await getDirHandle();
+    if (!dir) throw new Error('请先设置备份文件夹（裁剪前必须全量备份）');
+    const pre = await backupToFolder({ silent: true });
+    if (!pre.ok) throw new Error('裁剪前备份失败：' + pre.msg);
+
+    const db = await openDb(MAIN_DB);
+    const changes = [];
+    try {
+      const scopes = await scopeIdsFor(db, uuid);
+      for (const scope of scopes) {
+        const key = 'rp_hub_chat_' + scope;
+        const arr = await getVal(db, key);
+        if (Array.isArray(arr) && arr.length > keepN) {
+          const trimmed = arr.slice(-keepN);
+          await putVal(db, key, trimmed);
+          changes.push({ scope, before: arr.length, after: trimmed.length });
+        }
+      }
+    } finally { db.close(); }
+    return { pre, changes };
+  }
+
+  // 冷存档：把某角色的全部 scoped 数据 + 角色卡导出到独立文件，然后从主库移除
+  async function coldArchive(uuid) {
+    if (!uuid) throw new Error('没有有效的角色 uuid');
+    const dir = await getDirHandle();
+    if (!dir) throw new Error('请先设置备份文件夹');
+    if (!(await ensurePermission(dir, 'readwrite', true))) throw new Error('文件夹权限被拒绝');
+
+    const pre = await backupToFolder({ silent: true });
+    if (!pre.ok) throw new Error('归档前备份失败：' + pre.msg);
+
+    const db = await openDb(MAIN_DB);
+    let records, card;
+    try {
+      const chars = await getVal(db, 'rp_hub_characters');
+      if (!Array.isArray(chars)) throw new Error('未找到角色卡数组');
+      const idx = chars.findIndex(c => c && c.uuid === uuid);
+      if (idx < 0) throw new Error('未找到该角色卡');
+      card = chars[idx];
+      const scopes = await scopeIdsFor(db, uuid);
+      records = [];
+      for (const scope of scopes) {
+        for (const name of SCOPED_NAMES) {
+          const key = `rp_hub_${name}_${scope}`;
+          const value = await getVal(db, key);
+          if (value !== undefined) records.push([key, value]);
+        }
+      }
+      records.push(['__character_card__', card]);
+    } finally { db.close(); }
+
+    const name = `RPHub-cold-${safeName(card.name)}-${uuid.slice(0, 8)}-${stamp()}.jsonl`;
+    const parts = [];
+    for (const rec of records) parts.push(JSON.stringify(rec), '\n');
+    await writeLinesToHandle(dir, parts, name);
+
+    // 导出成功后才从主库移除，顺序：先删 scoped，再改 characters
+    const db2 = await openDb(MAIN_DB);
+    let removedKeys = 0;
+    try {
+      const chars = await getVal(db2, 'rp_hub_characters');
+      const removedIdx = idxOf(chars, uuid);
+      for (const [key] of records) {
+        if (key === '__character_card__') continue;
+        await delVal(db2, key);
+        removedKeys++;
+      }
+      const next = (chars || []).filter(c => !c || c.uuid !== uuid);
+      await putVal(db2, 'rp_hub_characters', next);
+
+      const last = await getVal(db2, 'last_active_char');
+      if (Number.isInteger(last)) {
+        if (removedIdx === last || next.length === 0) await delVal(db2, 'last_active_char');
+        else if (removedIdx < last) await putVal(db2, 'last_active_char', last - 1);
+      }
+    } finally { db2.close(); }
+
+    return { name, removedKeys, pre };
+  }
+
+  async function restoreColdArchive() {
+    const dir = await getDirHandle();
+    if (!dir) throw new Error('请先设置备份文件夹');
+    if (!(await ensurePermission(dir, 'read', true))) throw new Error('文件夹权限被拒绝');
+    let latest = null;
+    for await (const [name, handle] of dir.entries()) {
+      if (/^RPHub-cold-.*\.jsonl$/.test(name) && (!latest || name > latest.name)) latest = { name, handle };
+    }
+    if (!latest) throw new Error('文件夹里没有 RPHub-cold-*.jsonl 冷存档');
+
+    const file = await latest.handle.getFile();
+    const rows = [];
+    const reader = file.stream().getReader();
+    const decoder = new TextDecoder('utf-8');
+    let tail = '';
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const text = tail + decoder.decode(value, { stream: true });
+        const lines = text.split('\n');
+        tail = lines.pop();
+        for (const line of lines) if (line.trim()) rows.push(JSON.parse(line));
+      }
+      const last = tail + decoder.decode();
+      if (last.trim()) rows.push(JSON.parse(last));
+    } catch (e) { throw new Error('冷存档解析失败：' + e.message); }
+
+    const cardRow = rows.find(r => r[0] === '__character_card__');
+    const dataRows = rows.filter(r => r[0] !== '__character_card__');
+    if (!cardRow) throw new Error('冷存档缺少角色卡，文件可能损坏');
+
+    const db = await openDb(MAIN_DB, 1, (d) => {
+      if (!d.objectStoreNames.contains(MAIN_STORE)) d.createObjectStore(MAIN_STORE);
+    });
+    try {
+      for (const [k, v] of dataRows) await putVal(db, k, v);
+      const chars = await getVal(db, 'rp_hub_characters');
+      const next = Array.isArray(chars) ? chars.slice() : [];
+      const existing = idxOf(next, cardRow[1] && cardRow[1].uuid);
+      if (existing >= 0) next[existing] = cardRow[1];
+      else next.push(cardRow[1]);
+      await putVal(db, 'rp_hub_characters', next);
+    } finally { db.close(); }
+    return { name: latest.name, count: dataRows.length + 1 };
+  }
+
+  // ---------- UI ----------
+  function buildPanel() {
+    if (document.getElementById(PANEL_ID)) return;
+    const style = document.createElement('style');
+    style.textContent = `
+      #${PANEL_ID}{position:fixed;right:16px;bottom:16px;z-index:2147483000;width:262px;
+        font:13px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;color:#eaeaea;
+        background:#1d2126ee;border:1px solid #3a424a;border-radius:10px;box-shadow:0 8px 28px #0008;
+        backdrop-filter:blur(6px);overflow:hidden}
+      #${PANEL_ID} .hd{padding:9px 12px;background:#252b31;border-bottom:1px solid #3a424a;
+        font-weight:600;display:flex;justify-content:space-between;align-items:center;cursor:pointer}
+      #${PANEL_ID} .bd{padding:10px 12px;max-height:74vh;overflow:auto}
+      #${PANEL_ID} .st{font-size:11px;color:#9aa3ab;line-height:1.6;margin-bottom:8px;word-break:break-all;white-space:pre-line}
+      #${PANEL_ID} button{width:100%;margin:3px 0;padding:7px 8px;font-size:12px;cursor:pointer;
+        background:#2e353c;color:#eaeaea;border:1px solid #404850;border-radius:6px}
+      #${PANEL_ID} button:hover:not(:disabled){background:#3a434c}
+      #${PANEL_ID} button:disabled{opacity:.5;cursor:not-allowed}
+      #${PANEL_ID} button.main{background:#2f6b4f;border-color:#3f8768}
+      #${PANEL_ID} button.restore{background:#2b5773;border-color:#3b6f90}
+      #${PANEL_ID} button.warn{background:#4a3a2c;border-color:#6a5038}
+      #${PANEL_ID} .msg{font-size:11px;margin-top:8px;min-height:15px;color:#8fd0a8;word-break:break-all;white-space:pre-line}
+      #${PANEL_ID} .msg.err{color:#ff9a9a}
+      #${PANEL_ID} .ft{font-size:10px;color:#7c858d;margin-top:8px;border-top:1px solid #333a41;padding-top:7px}
+      #${PANEL_ID} details{margin-top:8px;border-top:1px solid #333a41;padding-top:6px}
+      #${PANEL_ID} summary{cursor:pointer;font-size:12px;color:#c5ccd2;padding:3px 0}
+      #${PANEL_ID} .mini{font-size:11px;padding:5px 6px;margin:2px 0}
+      #${PANEL_ID} .row{display:flex;gap:5px}
+      #${PANEL_ID} .row button{margin:2px 0}
+      #${PANEL_ID} .flist{font-size:10px;color:#9aa3ab;max-height:150px;overflow:auto;border:1px solid #333a41;border-radius:5px;padding:4px;margin:5px 0}
+      #${PANEL_ID} .flist div{display:flex;justify-content:space-between;gap:4px;padding:2px 0;border-bottom:1px solid #2c3238}
+      #${PANEL_ID} .flist button{width:auto;margin:0;padding:1px 6px;font-size:10px}
+    `;
+    document.head.appendChild(style);
+
+    const panel = document.createElement('div');
+    panel.id = PANEL_ID;
+    panel.innerHTML = `
+      <div class="hd" id="rph-vault-hd"><span>RP-Hub 数据保险箱</span><span id="rph-vault-toggle">−</span></div>
+      <div class="bd" id="rph-vault-bd">
+        <div class="st" id="rph-vault-st">读取状态中…</div>
+        <button class="main" id="rph-bk">一键备份到文件夹</button>
+        <button class="restore" id="rph-rs">一键恢复（最新备份）</button>
+        <button id="rph-files">管理备份文件</button>
+        <button id="rph-dir">设置 / 更换备份文件夹</button>
+        <div class="msg" id="rph-msg"></div>
+        <details>
+          <summary>角色与瘦身工具 ▾</summary>
+          <button class="mini" id="rph-roles">查看角色 / 对话数</button>
+          <div class="flist" id="rph-rolelist" style="display:none"></div>
+          <div class="row">
+            <button class="mini" id="rph-trim">裁剪当前角色聊天</button>
+            <button class="mini" id="rph-cold">冷存档当前角色</button>
+          </div>
+          <button class="mini" id="rph-coldrs">恢复最近冷存档</button>
+        </details>
+        <details>
+          <summary>其他 ▾</summary>
+          <button class="mini" id="rph-dl">导出到下载文件夹</button>
+          <button class="mini warn" id="rph-auto">自动备份：关闭</button>
+        </details>
+        <div class="ft">保留最近 ${KEEP} 份备份，旧备份自动删除。裁剪/归档前强制全量备份。数据含 API 密钥。</div>
+      </div>`;
+    document.body.appendChild(panel);
+
+    const $ = (id) => document.getElementById(id);
+    const msg = (text, err = false) => {
+      const el = $('rph-msg');
+      el.textContent = text;
+      el.className = err ? 'msg err' : 'msg';
+    };
+    const ids = ['rph-bk', 'rph-rs', 'rph-files', 'rph-dir', 'rph-roles', 'rph-trim', 'rph-cold', 'rph-coldrs', 'rph-dl'];
+    const busy = (on) => { ids.forEach((id) => { $(id).disabled = on; }); };
+    let roleCache = [];
+
+    $('rph-vault-hd').onclick = () => {
+      const bd = $('rph-vault-bd');
+      const hidden = bd.style.display === 'none';
+      bd.style.display = hidden ? '' : 'none';
+      $('rph-vault-toggle').textContent = hidden ? '−' : '+';
+    };
+
+    const refreshStatus = async () => {
+      try {
+        const n = await countRecords();
+        const dir = await getDirHandle();
+        const auto = await new Promise((r) => chrome.storage.local.get(AUTO_KEY, (o) => r(!!o[AUTO_KEY])));
+        let files = '';
+        if (dir) {
+          const list = await listBackupFiles(dir);
+          const full = list.filter(f => BACKUP_RE.test(f.name));
+          const cold = list.filter(f => /^RPHub-cold-/.test(f.name));
+          files = `\n备份文件：${full.length} 份（保留 ${KEEP}）· 冷存档：${cold.length} 份`;
+        }
+        const role = roleCache.find(r => r.active);
+        const roleLine = role ? `\n当前角色：${role.name}（${role.messages} 条对话）` : '';
+        $('rph-vault-st').textContent = `当前数据：${n} 条记录${roleLine}\n备份文件夹：${dir ? dir.name : '未设置'}${files}\n自动备份：${auto ? '每 30 分钟' : '关闭'}`;
+        $('rph-auto').textContent = `自动备份：${auto ? '开启（每 30 分钟）' : '关闭'}`;
+      } catch (e) {
+        $('rph-vault-st').textContent = `状态读取失败：${e.message}`;
+      }
+    };
+
+    $('rph-bk').onclick = async () => {
+      busy(true); msg('正在备份…');
+      try {
+        const r = await backupToFolder();
+        if (r.ok) msg(`完成：${r.count} 条 → ${r.name}（${r.folder}）` + (r.removed.length ? `\n已轮转删除 ${r.removed.length} 份旧备份` : ''));
+        else msg(r.msg, true);
+      } catch (e) { msg('备份失败：' + e.message, true); }
+      finally { busy(false); refreshStatus(); }
+    };
+
+    $('rph-rs').onclick = async () => {
+      if (!confirm('恢复会用备份覆盖本机同名数据，确定继续？建议先点一次“一键备份”。')) return;
+      busy(true); msg('正在恢复…');
+      try {
+        const r = await restoreFromFolder();
+        msg(r.ok ? `完成：${r.count} 条已恢复（失败 ${r.failed} 条），来自 ${r.label}\n建议刷新页面确认。` : r.msg, !r.ok);
+      } catch (e) { msg('恢复失败：' + e.message, true); }
+      finally { busy(false); refreshStatus(); }
+    };
+
+    $('rph-files').onclick = async () => {
+      busy(true); msg('读取备份列表…');
+      try {
+        const dir = await getDirHandle();
+        if (!dir) throw new Error('请先设置备份文件夹');
+        const list = await listBackupFiles(dir);
+        const box = $('rph-rolelist');
+        box.style.display = 'block';
+        box.innerHTML = list.length ? list.map(f =>
+          `<div><span>${f.name}<br>${(f.size / 1048576).toFixed(1)} MB</span><button data-del="${f.name.replace(/"/g, '&quot;')}">删除</button></div>`
+        ).join('') : '<div>（文件夹里没有备份文件）</div>';
+        box.querySelectorAll('button[data-del]').forEach(b => {
+          b.onclick = async () => {
+            const name = b.getAttribute('data-del');
+            if (!confirm(`确定删除备份：${name}？此操作不可撤销。`)) return;
+            try { await dir.removeEntry(name); msg('已删除：' + name); b.parentElement.remove(); }
+            catch (e) { msg('删除失败：' + e.message, true); }
+            refreshStatus();
+          };
+        });
+        msg(`共 ${list.length} 个文件（全量 ${list.filter(f => BACKUP_RE.test(f.name)).length} / 冷存档 ${list.filter(f => /^RPHub-cold-/.test(f.name)).length}）`);
+      } catch (e) { msg('列出失败：' + e.message, true); }
+      finally { busy(false); }
+    };
+
+    $('rph-dir').onclick = async () => {
+      busy(true); msg('请选择文件夹…');
+      try {
+        const h = await window.showDirectoryPicker({ mode: 'readwrite' });
+        await setDirHandle(h);
+        msg('已记住文件夹：' + h.name);
+      } catch (e) { if (e.name !== 'AbortError') msg('授权失败：' + e.message, true); }
+      finally { busy(false); refreshStatus(); }
+    };
+
+    $('rph-roles').onclick = async () => {
+      busy(true); msg('读取角色列表…');
+      try {
+        roleCache = await listRoles();
+        const box = $('rph-rolelist');
+        box.style.display = 'block';
+        box.innerHTML = roleCache.length ? roleCache.map(r =>
+          `<div><span>${r.active ? '★ ' : ''}${r.name.slice(0, 18)}<br>${r.messages} 条${r.branches ? ` · ${r.branches} 分支` : ''}</span><span>${r.uuid.slice(0, 8)}</span></div>`
+        ).join('') : '<div>（未找到角色卡）</div>';
+        const cur = roleCache.find(r => r.active);
+        msg(cur ? `当前角色：${cur.name}\n对话：${cur.messages} 条（含 ${cur.branches} 个分支）` : '没有当前角色');
+      } catch (e) { msg('读取失败：' + e.message, true); }
+      finally { busy(false); refreshStatus(); }
+    };
+
+    $('rph-trim').onclick = async () => {
+      let cur = roleCache.find(r => r.active);
+      if (!cur) { msg('请先点“查看角色 / 对话数”', true); return; }
+      const raw = prompt(`裁剪「${cur.name}」的聊天记录。\n当前 ${cur.messages} 条。\n保留最近多少条？（裁剪前会自动全量备份）`, '200');
+      if (raw === null) return;
+      const keep = parseInt(raw, 10);
+      if (!Number.isInteger(keep) || keep < 1) { msg('保留条数必须是正整数', true); return; }
+      if (!confirm(`确定把「${cur.name}」裁到最近 ${keep} 条？旧对话只存在于备份文件中。`)) return;
+      busy(true); msg('正在裁剪…');
+      try {
+        const r = await trimChat(cur.uuid, keep);
+        const total = r.changes.reduce((a, c) => a + (c.before - c.after), 0);
+        msg(`完成：删除 ${total} 条旧消息，涉及 ${r.changes.length} 个 scope。\n完整备份：${r.pre.name}`);
+        roleCache = await listRoles();
+      } catch (e) { msg('裁剪失败：' + e.message, true); }
+      finally { busy(false); refreshStatus(); }
+    };
+
+    $('rph-cold').onclick = async () => {
+      const cur = roleCache.find(r => r.active);
+      if (!cur) { msg('请先点“查看角色 / 对话数”', true); return; }
+      if (!confirm(`冷存档「${cur.name}」？\n会导出该角色全部数据到独立文件，然后从主库移除。\n可从“恢复最近冷存档”导回。`)) return;
+      busy(true); msg('正在归档…');
+      try {
+        const r = await coldArchive(cur.uuid);
+        msg(`归档完成：${r.name}\n移除 ${r.removedKeys} 项数据。\n完整备份：${r.pre.name}`);
+        roleCache = await listRoles();
+      } catch (e) { msg('归档失败：' + e.message, true); }
+      finally { busy(false); refreshStatus(); }
+    };
+
+    $('rph-coldrs').onclick = async () => {
+      if (!confirm('恢复最近的冷存档？角色卡会加回当前角色列表。')) return;
+      busy(true); msg('正在恢复冷存档…');
+      try {
+        const r = await restoreColdArchive();
+        msg(`恢复完成：${r.count} 项，来自 ${r.name}\n请刷新页面确认。`);
+        roleCache = await listRoles();
+      } catch (e) { msg('恢复失败：' + e.message, true); }
+      finally { busy(false); refreshStatus(); }
+    };
+
+    $('rph-dl').onclick = async () => {
+      busy(true); msg('正在导出…');
+      try {
+        const r = await backupToDownload();
+        msg(`完成：${r.count} 条已下载到浏览器下载文件夹`);
+      } catch (e) { msg('导出失败：' + e.message, true); }
+      finally { busy(false); refreshStatus(); }
+    };
+
+    $('rph-auto').onclick = async () => {
+      const cur = await new Promise((r) => chrome.storage.local.get(AUTO_KEY, (o) => r(!!o[AUTO_KEY])));
+      await chrome.storage.local.set({ [AUTO_KEY]: !cur });
+      msg(cur ? '自动备份已关闭' : '自动备份已开启（每 30 分钟，需文件夹权限）');
+      refreshStatus();
+    };
+
+    refreshStatus();
+    setInterval(() => { refreshStatus(); }, 60000);
+
+    setInterval(async () => {
+      try {
+        const on = await new Promise((r) => chrome.storage.local.get(AUTO_KEY, (o) => r(!!o[AUTO_KEY])));
+        if (!on) return;
+        const dir = await getDirHandle();
+        if (!dir) return;
+        if (!(await ensurePermission(dir, 'readwrite', false))) return;
+        const r = await backupToFolder({ silent: true });
+        if (r.ok) console.log('[RP-Hub Vault] auto backup:', r.count, r.name, 'rotated:', r.removed.length);
+      } catch (e) { console.warn('[RP-Hub Vault] auto backup skipped:', e.message); }
+    }, AUTO_MS);
+  }
+
+  // ---------- messages from popup ----------
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    (async () => {
+      try {
+        switch (message && message.cmd) {
+          case 'status': {
+            const n = await countRecords().catch(() => -1);
+            const dir = await getDirHandle().catch(() => null);
+            const auto = await new Promise((r) => chrome.storage.local.get(AUTO_KEY, (o) => r(!!o[AUTO_KEY])));
+            let backups = 0, cold = 0;
+            if (dir) {
+              const list = await listBackupFiles(dir).catch(() => []);
+              backups = list.filter(f => BACKUP_RE.test(f.name)).length;
+              cold = list.filter(f => /^RPHub-cold-/.test(f.name)).length;
+            }
+            sendResponse({ ok: true, count: n, folder: dir ? dir.name : null, auto, backups, cold });
+            break;
+          }
+          case 'roles': {
+            sendResponse({ ok: true, roles: await listRoles() });
+            break;
+          }
+          case 'trim': {
+            const r = await trimChat(message.uuid, message.keep);
+            sendResponse({ ok: true, changes: r.changes, backup: r.pre.name });
+            break;
+          }
+          case 'cold': {
+            const r = await coldArchive(message.uuid);
+            sendResponse({ ok: true, name: r.name, removed: r.removedKeys });
+            break;
+          }
+          case 'coldRestore': {
+            const r = await restoreColdArchive();
+            sendResponse({ ok: true, name: r.name, count: r.count });
+            break;
+          }
+          case 'backup': { sendResponse(await backupToFolder()); break; }
+          case 'restore': { sendResponse(await restoreFromFolder()); break; }
+          case 'setFolder': {
+            const h = await window.showDirectoryPicker({ mode: 'readwrite' });
+            await setDirHandle(h);
+            sendResponse({ ok: true, folder: h.name });
+            break;
+          }
+          case 'focus': {
+            const el = document.getElementById(PANEL_ID);
+            if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            sendResponse({ ok: !!el });
+            break;
+          }
+          default: sendResponse({ ok: false, msg: '未知命令' });
+        }
+      } catch (e) { sendResponse({ ok: false, msg: e.message }); }
+    })();
+    return true;
+  });
+
+  if (document.body) buildPanel();
+  else document.addEventListener('DOMContentLoaded', buildPanel, { once: true });
+})();

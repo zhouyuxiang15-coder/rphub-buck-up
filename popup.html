@@ -1,0 +1,45 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<style>
+  body{font:13px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;width:300px;margin:0;padding:14px;
+    background:#faf8f5;color:#2b2b2b}
+  h2{font-size:15px;margin:0 0 8px;color:#7b2d3a}
+  #status{font-size:12px;background:#fff;border:1px solid #e5ded7;border-radius:8px;padding:10px;
+    margin-bottom:10px;line-height:1.7;word-break:break-all;white-space:pre-line}
+  .row{display:flex;gap:6px;margin:6px 0}
+  button{flex:1;font-size:12px;padding:7px;border:1px solid #e5ded7;border-radius:6px;
+    background:#fff;color:#2b2b2b;cursor:pointer}
+  button:hover{background:#f4f1ec;border-color:#7b2d3a}
+  button.main{background:#2f6b4f;border-color:#2f6b4f;color:#fff}
+  button.restore{background:#2b5773;border-color:#2b5773;color:#fff}
+  button.danger{background:#8c3a3a;border-color:#8c3a3a;color:#fff}
+  details{margin-top:10px;border-top:1px solid #e5ded7;padding-top:8px}
+  summary{cursor:pointer;font-size:12px;color:#7b2d3a}
+  .note{font-size:11px;color:#6b6560;margin-top:10px;line-height:1.6}
+  .err{color:#b3261e}
+  #rolelist{font-size:11px;max-height:180px;overflow:auto;border:1px solid #e5ded7;border-radius:6px;padding:4px;margin:6px 0;display:none}
+  #rolelist div{padding:3px 4px;border-bottom:1px solid #eee}
+</style>
+</head>
+<body>
+  <h2>RP-Hub 数据保险箱</h2>
+  <div id="status">读取中…</div>
+  <div class="row"><button class="main" id="bk">一键备份</button><button class="restore" id="rs">一键恢复</button></div>
+  <div class="row"><button id="dir">设置文件夹</button><button id="focus">打开页面面板</button></div>
+  <details>
+    <summary>角色与瘦身 ▾</summary>
+    <div class="row"><button id="roles">查看角色 / 对话数</button></div>
+    <div id="rolelist"></div>
+    <div class="row"><button id="trim">裁剪当前角色</button><button id="cold">冷存档当前角色</button></div>
+    <div class="row"><button id="coldrs">恢复最近冷存档</button></div>
+  </details>
+  <div class="note">
+    需要在 <b>https://sta1n156.github.io/</b> 页面上使用。自动保留最近 3 份备份，旧备份自动删除。
+    裁剪 / 归档前会自动全量备份。备份文件含 API 密钥，请妥善保管。
+  </div>
+  <div class="note err" id="err"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
