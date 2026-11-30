@@ -106,6 +106,35 @@
     return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
   }
 
+  // 把值拆成小片段写进 parts，绝不一次 JSON.stringify 整个巨型数组。
+  // 542MB 的聊天数组若整体 stringify 会生成 5 亿字符的单字符串，逼近 V8 上限并撑爆内存。
+  function pushValue(parts, v) {
+    if (v === null || typeof v !== 'object') { parts.push(JSON.stringify(v)); return; }
+    if (Array.isArray(v)) {
+      parts.push('[');
+      for (let i = 0; i < v.length; i++) {
+        if (i) parts.push(',');
+        pushValue(parts, v[i]);   // 逐元素，每个片段都是小字符串
+      }
+      parts.push(']');
+      return;
+    }
+    const keys = Object.keys(v);
+    parts.push('{');
+    for (let i = 0; i < keys.length; i++) {
+      if (i) parts.push(',');
+      parts.push(JSON.stringify(keys[i]), ':');
+      pushValue(parts, v[keys[i]]);
+    }
+    parts.push('}');
+  }
+
+  function pushRecord(parts, key, value) {
+    parts.push('[', JSON.stringify(key), ',');
+    pushValue(parts, value);
+    parts.push(']\n');
+  }
+
   async function collectLines() {
     const db = await openDb(MAIN_DB);
     const parts = [];
@@ -118,7 +147,7 @@
           const cursor = req.result;
           if (!cursor) return resolve();
           try {
-            parts.push(JSON.stringify([cursor.key, cursor.value]), '\n');
+            pushRecord(parts, cursor.key, cursor.value);
             count++;
             cursor.continue();
           } catch (e) { reject(e); }
@@ -133,12 +162,29 @@
     const fh = await dirHandle.getFileHandle(name, { create: true });
     const writable = await fh.createWritable();
     try {
-      for (const part of parts) await writable.write(part);
+      // 把小片段攒成 ~1MB 的块再写，减少 write 调用次数，同时避免生成巨型字符串
+      let buf = [], size = 0;
+      for (const part of parts) {
+        buf.push(part);
+        size += part.length;
+        if (size >= 1_000_000) {
+          await writable.write(buf.join(''));
+          buf = []; size = 0;
+        }
+      }
+      if (buf.length) await writable.write(buf.join(''));
     } finally { await writable.close(); }
   }
 
   async function listBackupFiles(dirHandle) {
     const files = [];
+    // 权限失效时 entries() 会抛 "The request is not allowed by the user agent..."，
+    // 这里转成明确的中文错误，避免状态栏出现看不懂的英文。
+    if (!(await ensurePermission(dirHandle, 'read', false))) {
+      const e = new Error('文件夹权限已失效，请点“设置 / 更换备份文件夹”重新授权一次');
+      e.code = 'PERM';
+      throw e;
+    }
     for await (const [name, handle] of dirHandle.entries()) {
       if (BACKUP_RE.test(name) || /^RPHub-cold-/.test(name)) {
         let size = 0;
@@ -510,16 +556,21 @@
         const n = await countRecords();
         const dir = await getDirHandle();
         const auto = await new Promise((r) => chrome.storage.local.get(AUTO_KEY, (o) => r(!!o[AUTO_KEY])));
-        let files = '';
+        let files = '', permWarn = '';
         if (dir) {
-          const list = await listBackupFiles(dir);
-          const full = list.filter(f => BACKUP_RE.test(f.name));
-          const cold = list.filter(f => /^RPHub-cold-/.test(f.name));
-          files = `\n备份文件：${full.length} 份（保留 ${KEEP}）· 冷存档：${cold.length} 份`;
+          try {
+            const list = await listBackupFiles(dir);
+            const full = list.filter(f => BACKUP_RE.test(f.name));
+            const cold = list.filter(f => /^RPHub-cold-/.test(f.name));
+            files = `\n备份文件：${full.length} 份（保留 ${KEEP}）· 冷存档：${cold.length} 份`;
+          } catch (e) {
+            // 权限失效单独提示，其余状态照常显示，不再整块标红成英文报错
+            permWarn = e.code === 'PERM' ? '\n⚠ 文件夹权限失效，请点“设置 / 更换备份文件夹”重新授权' : `\n⚠ 读取备份目录失败：${e.message}`;
+          }
         }
         const role = roleCache.find(r => r.active);
         const roleLine = role ? `\n当前角色：${role.name}（${role.messages} 条对话）` : '';
-        $('rph-vault-st').textContent = `当前数据：${n} 条记录${roleLine}\n备份文件夹：${dir ? dir.name : '未设置'}${files}\n自动备份：${auto ? '每 30 分钟' : '关闭'}`;
+        $('rph-vault-st').textContent = `当前数据：${n} 条记录${roleLine}\n备份文件夹：${dir ? dir.name : '未设置'}${files}${permWarn}\n自动备份：${auto ? '每 30 分钟' : '关闭'}`;
         $('rph-auto').textContent = `自动备份：${auto ? '开启（每 30 分钟）' : '关闭'}`;
       } catch (e) {
         $('rph-vault-st').textContent = `状态读取失败：${e.message}`;
