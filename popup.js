@@ -95,7 +95,7 @@ document.addEventListener('DOMContentLoaded', () => {
     showError(''); $('status').textContent = '正在归档…';
     const r = await send({ cmd: 'cold', uuid: cur.uuid });
     if (r && r.ok) {
-      $('status').textContent = `归档完成：${r.name}\n移除 ${r.removed} 项数据`;
+      $('status').textContent = `归档完成：${r.name}\n移除 ${r.removed} 项数据${r.replaced ? `\n已覆盖 ${r.replaced} 份旧冷存档` : ''}`;
       rolesCache = (await send({ cmd: 'rolesLight' })).roles;   // 轻量刷新，避免重复统计几百 MB 聊天
     }
     refresh();

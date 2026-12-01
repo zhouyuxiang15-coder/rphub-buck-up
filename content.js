@@ -443,6 +443,19 @@
     for (const rec of records) parts.push(JSON.stringify(rec), '\n');
     await writeLinesToHandle(dir, parts, name);
 
+    // 覆盖同角色的旧冷存档：必须先写新文件成功再删旧档，避免中途失败导致无档可恢复。
+    // 用 uuid 前 8 位 + 时间戳后缀锚定，避免误删其他角色（角色名里可能含连字符）。
+    const uuidTag = uuid.slice(0, 8);
+    const oldRe = new RegExp(`-${uuidTag}-\\d{8}-\\d{6}\\.jsonl$`);
+    const oldNames = [];
+    for await (const [oldName] of dir.entries()) {
+      if (/^RPHub-cold-/.test(oldName) && oldRe.test(oldName) && oldName !== name) oldNames.push(oldName);
+    }
+    const replaced = [];
+    for (const oldName of oldNames) {
+      try { await dir.removeEntry(oldName); replaced.push(oldName); } catch (_) { }
+    }
+
     // 导出成功后才从主库移除，顺序：先删 scoped，再改 characters
     const db2 = await openDb(MAIN_DB);
     let removedKeys = 0;
@@ -464,7 +477,7 @@
       }
     } finally { db2.close(); }
 
-    return { name, removedKeys, pre };
+    return { name, removedKeys, pre, replaced };
   }
 
   // 流式恢复：边读边解析边写库，不在内存里堆整个冷存档。
@@ -751,7 +764,7 @@
       busy(true); msg('正在归档…');
       try {
         const r = await coldArchive(cur.uuid);
-        msg(`归档完成：${r.name}\n移除 ${r.removedKeys} 项数据。\n完整备份：${r.pre.name}`);
+        msg(`归档完成：${r.name}\n移除 ${r.removedKeys} 项数据。${r.replaced.length ? `\n已覆盖该角色的 ${r.replaced.length} 份旧冷存档。` : ''}\n完整备份：${r.pre.name}`);
         invalidateRoles();
         roleCache = await listRolesLight();   // 轻量刷新，避免刚归档完又吞一遍大数组
       } catch (e) { msg('归档失败：' + e.message, true); }
@@ -841,7 +854,7 @@
           case 'cold': {
             const r = await coldArchive(message.uuid);
             invalidateRoles();
-            sendResponse({ ok: true, name: r.name, removed: r.removedKeys });
+            sendResponse({ ok: true, name: r.name, removed: r.removedKeys, replaced: r.replaced.length });
             break;
           }
           case 'coldRestore': {
