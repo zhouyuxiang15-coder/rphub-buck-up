@@ -14,6 +14,17 @@
   const SCOPED_NAMES = ['chat', 'classic_memories', 'branches'];
   const BACKUP_RE = /^RPHub-\d{8}-\d{6}\.jsonl$/;
 
+  // 角色列表缓存：聊天数组可达 500MB+，短时间内复用结果，避免反复读取压垮页面
+  let roleListCache = null;      // 轻量列表：角色卡 + active 标记
+  let roleListAt = 0;
+  let chatCountCache = null;     // uuid -> { messages, branches }
+  let chatCountAt = 0;
+  const ROLES_TTL = 5 * 60 * 1000;
+  function invalidateRoles() {
+    roleListCache = null; roleListAt = 0;
+    chatCountCache = null; chatCountAt = 0;
+  }
+
   // ---------- generic IndexedDB helpers ----------
   const openDb = (name, version, onUpgrade) => new Promise((resolve, reject) => {
     const req = version == null ? indexedDB.open(name) : indexedDB.open(name, version);
@@ -292,39 +303,72 @@
 
   const idxOf = (chars, uuid) => Array.isArray(chars) ? chars.findIndex(c => c && c.uuid === uuid) : -1;
 
-  async function listRoles() {
+  // 轻量：只读角色卡 + last_active_char，不碰聊天大数组
+  async function listRolesLight() {
+    if (roleListCache && Date.now() - roleListAt < ROLES_TTL) return roleListCache;
     const db = await openDb(MAIN_DB);
     const roles = [];
     try {
       const chars = await getVal(db, 'rp_hub_characters');
-      if (!Array.isArray(chars)) return roles;
-      const last = await getVal(db, 'last_active_char');
+      if (!Array.isArray(chars)) { roleListCache = roles; roleListAt = Date.now(); return roles; }
+      const last = await getVal(db, 'rp_hub_last_active_char');
       for (let i = 0; i < chars.length; i++) {
         const c = chars[i] || {};
-        let messages = 0;
-        let branches = 0;
-        if (c.uuid) {
-          const chat = await getVal(db, 'rp_hub_chat_' + c.uuid);
-          if (Array.isArray(chat)) messages = chat.length;
-          const br = await getVal(db, 'rp_hub_branches_' + c.uuid);
-          if (br && Array.isArray(br.branches)) {
-            for (const b of br.branches) {
-              if (!b || b.id === 'main') continue;
-              branches++;
-              const bc = await getVal(db, `rp_hub_chat_${c.uuid}__branch__${b.id}`);
-              if (Array.isArray(bc)) messages += bc.length;
-            }
-          }
-        }
-        roles.push({ index: i, uuid: c.uuid || '', name: c.name || '(未命名)', messages, branches, active: i === last });
+        roles.push({ index: i, uuid: c.uuid || '', name: c.name || '(未命名)', messages: -1, branches: 0, active: i === last });
       }
+      roleListCache = roles;
+      roleListAt = Date.now();
     } finally { db.close(); }
     return roles;
   }
 
+  // 完整：逐个补上聊天条数。大数组只读一次，之后走缓存；读到的数组用完即弃，不长期持有
+  async function listRoles(force = false) {
+    const roles = (await listRolesLight()).map(r => ({ ...r }));
+    if (!force && chatCountCache && Date.now() - chatCountAt < ROLES_TTL) {
+      for (const r of roles) {
+        const c = chatCountCache[r.uuid];
+        if (c) { r.messages = c.messages; r.branches = c.branches; }
+      }
+      return roles;
+    }
+    const db = await openDb(MAIN_DB);
+    const counts = {};
+    try {
+      for (const r of roles) {
+        if (!r.uuid) continue;
+        let messages = 0, branches = 0;
+        let chat = await getVal(db, 'rp_hub_chat_' + r.uuid);
+        if (Array.isArray(chat)) messages = chat.length;
+        chat = null; // 释放引用，避免大数组滞留
+        const br = await getVal(db, 'rp_hub_branches_' + r.uuid);
+        if (br && Array.isArray(br.branches)) {
+          for (const b of br.branches) {
+            if (!b || b.id === 'main') continue;
+            branches++;
+            let bc = await getVal(db, `rp_hub_chat_${r.uuid}__branch__${b.id}`);
+            if (Array.isArray(bc)) messages += bc.length;
+            bc = null;
+          }
+        }
+        counts[r.uuid] = { messages, branches };
+      }
+      chatCountCache = counts;
+      chatCountAt = Date.now();
+    } finally { db.close(); }
+    for (const r of roles) {
+      const c = counts[r.uuid];
+      if (c) { r.messages = c.messages; r.branches = c.branches; }
+    }
+    return roles;
+  }
+
   async function currentRole() {
-    const roles = await listRoles();
-    return roles.find(r => r.active) || null;
+    const roles = await listRolesLight();
+    const r = roles.find(x => x.active);
+    if (!r) return null;
+    const full = await listRoles();
+    return full.find(x => x.uuid === r.uuid) || { ...r, messages: -1 };
   }
 
   async function scopeIdsFor(db, uuid) {
@@ -568,8 +612,10 @@
             permWarn = e.code === 'PERM' ? '\n⚠ 文件夹权限失效，请点“设置 / 更换备份文件夹”重新授权' : `\n⚠ 读取备份目录失败：${e.message}`;
           }
         }
+        // 只用轻量缓存，绝不为状态栏去读 542MB 聊天数组
+        if (!roleCache.length) roleCache = await listRolesLight();
         const role = roleCache.find(r => r.active);
-        const roleLine = role ? `\n当前角色：${role.name}（${role.messages} 条对话）` : '';
+        const roleLine = role ? `\n当前角色：${role.name}${role.messages >= 0 ? `（${role.messages} 条对话）` : '（条数未统计，点“查看角色”获取）'}` : '';
         $('rph-vault-st').textContent = `当前数据：${n} 条记录${roleLine}\n备份文件夹：${dir ? dir.name : '未设置'}${files}${permWarn}\n自动备份：${auto ? '每 30 分钟' : '关闭'}`;
         $('rph-auto').textContent = `自动备份：${auto ? '开启（每 30 分钟）' : '关闭'}`;
       } catch (e) {
@@ -633,13 +679,13 @@
     };
 
     $('rph-roles').onclick = async () => {
-      busy(true); msg('读取角色列表…');
+      busy(true); msg('正在统计各角色对话数（大聊天可能需要十几秒，请勿重复点击）…');
       try {
-        roleCache = await listRoles();
+        roleCache = await listRoles(true);
         const box = $('rph-rolelist');
         box.style.display = 'block';
         box.innerHTML = roleCache.length ? roleCache.map(r =>
-          `<div><span>${r.active ? '★ ' : ''}${r.name.slice(0, 18)}<br>${r.messages} 条${r.branches ? ` · ${r.branches} 分支` : ''}</span><span>${r.uuid.slice(0, 8)}</span></div>`
+          `<div><span>${r.active ? '★ ' : ''}${r.name.slice(0, 18)}<br>${r.messages >= 0 ? r.messages + ' 条' : '条数未知'}${r.branches ? ` · ${r.branches} 分支` : ''}</span><span>${r.uuid.slice(0, 8)}</span></div>`
         ).join('') : '<div>（未找到角色卡）</div>';
         const cur = roleCache.find(r => r.active);
         msg(cur ? `当前角色：${cur.name}\n对话：${cur.messages} 条（含 ${cur.branches} 个分支）` : '没有当前角色');
@@ -647,10 +693,16 @@
       finally { busy(false); refreshStatus(); }
     };
 
+    const resolveCurrent = async () => {
+      if (!roleCache.length) roleCache = await listRolesLight();
+      return roleCache.find(r => r.active) || null;
+    };
+
     $('rph-trim').onclick = async () => {
-      let cur = roleCache.find(r => r.active);
-      if (!cur) { msg('请先点“查看角色 / 对话数”', true); return; }
-      const raw = prompt(`裁剪「${cur.name}」的聊天记录。\n当前 ${cur.messages} 条。\n保留最近多少条？（裁剪前会自动全量备份）`, '200');
+      const cur = await resolveCurrent();
+      if (!cur) { msg('没有找到当前角色。请在 RP-Hub 里先打开一个角色对话，再回来操作。', true); return; }
+      const countHint = cur.messages >= 0 ? `当前 ${cur.messages} 条。` : '（条数未统计）';
+      const raw = prompt(`裁剪「${cur.name}」的聊天记录。\n${countHint}\n保留最近多少条？（裁剪前会自动全量备份）`, '200');
       if (raw === null) return;
       const keep = parseInt(raw, 10);
       if (!Number.isInteger(keep) || keep < 1) { msg('保留条数必须是正整数', true); return; }
@@ -660,20 +712,22 @@
         const r = await trimChat(cur.uuid, keep);
         const total = r.changes.reduce((a, c) => a + (c.before - c.after), 0);
         msg(`完成：删除 ${total} 条旧消息，涉及 ${r.changes.length} 个 scope。\n完整备份：${r.pre.name}`);
-        roleCache = await listRoles();
+        invalidateRoles();
+        roleCache = await listRoles(true);
       } catch (e) { msg('裁剪失败：' + e.message, true); }
       finally { busy(false); refreshStatus(); }
     };
 
     $('rph-cold').onclick = async () => {
-      const cur = roleCache.find(r => r.active);
-      if (!cur) { msg('请先点“查看角色 / 对话数”', true); return; }
+      const cur = await resolveCurrent();
+      if (!cur) { msg('没有找到当前角色。请在 RP-Hub 里先打开一个角色对话，再回来操作。', true); return; }
       if (!confirm(`冷存档「${cur.name}」？\n会导出该角色全部数据到独立文件，然后从主库移除。\n可从“恢复最近冷存档”导回。`)) return;
       busy(true); msg('正在归档…');
       try {
         const r = await coldArchive(cur.uuid);
         msg(`归档完成：${r.name}\n移除 ${r.removedKeys} 项数据。\n完整备份：${r.pre.name}`);
-        roleCache = await listRoles();
+        invalidateRoles();
+        roleCache = await listRoles(true);
       } catch (e) { msg('归档失败：' + e.message, true); }
       finally { busy(false); refreshStatus(); }
     };
@@ -684,7 +738,8 @@
       try {
         const r = await restoreColdArchive();
         msg(`恢复完成：${r.count} 项，来自 ${r.name}\n请刷新页面确认。`);
-        roleCache = await listRoles();
+        invalidateRoles();
+        roleCache = await listRoles(true);
       } catch (e) { msg('恢复失败：' + e.message, true); }
       finally { busy(false); refreshStatus(); }
     };
@@ -739,22 +794,31 @@
             sendResponse({ ok: true, count: n, folder: dir ? dir.name : null, auto, backups, cold });
             break;
           }
+          case 'rolesLight': {
+            const roles = await listRolesLight();
+            const cur = roles.find(r => r.active) || null;
+            sendResponse({ ok: true, role: cur, roles });
+            break;
+          }
           case 'roles': {
-            sendResponse({ ok: true, roles: await listRoles() });
+            sendResponse({ ok: true, roles: await listRoles(true) });
             break;
           }
           case 'trim': {
             const r = await trimChat(message.uuid, message.keep);
+            invalidateRoles();
             sendResponse({ ok: true, changes: r.changes, backup: r.pre.name });
             break;
           }
           case 'cold': {
             const r = await coldArchive(message.uuid);
+            invalidateRoles();
             sendResponse({ ok: true, name: r.name, removed: r.removedKeys });
             break;
           }
           case 'coldRestore': {
             const r = await restoreColdArchive();
+            invalidateRoles();
             sendResponse({ ok: true, name: r.name, count: r.count });
             break;
           }

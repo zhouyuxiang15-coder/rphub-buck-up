@@ -30,6 +30,12 @@ async function refresh() {
 
 let rolesCache = [];
 
+// 轻量定位当前角色：只读角色卡，不统计聊天条数（避免大数组反复载入）
+async function currentRoleLight() {
+  const r = await send({ cmd: 'rolesLight' });
+  return r && r.ok ? (r.role || null) : null;
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   refresh();
   $('bk').onclick = async () => {
@@ -66,9 +72,9 @@ document.addEventListener('DOMContentLoaded', () => {
     ).join('') : '<div>（未找到角色卡）</div>';
   };
   $('trim').onclick = async () => {
-    const cur = rolesCache.find(x => x.active);
-    if (!cur) { showError('请先点“查看角色 / 对话数”'); return; }
-    const raw = prompt(`裁剪「${cur.name}」的聊天，当前 ${cur.messages} 条。\n保留最近多少条？（会自动先全量备份）`, '200');
+    const cur = await currentRoleLight();
+    if (!cur) { showError('没有找到当前角色。请先在 RP-Hub 里打开一个角色对话。'); return; }
+    const raw = prompt(`裁剪「${cur.name}」的聊天。\n保留最近多少条？（会自动先全量备份）`, '200');
     if (raw === null) return;
     const keep = parseInt(raw, 10);
     if (!Number.isInteger(keep) || keep < 1) { showError('保留条数必须是正整数'); return; }
@@ -83,8 +89,8 @@ document.addEventListener('DOMContentLoaded', () => {
     refresh();
   };
   $('cold').onclick = async () => {
-    const cur = rolesCache.find(x => x.active);
-    if (!cur) { showError('请先点“查看角色 / 对话数”'); return; }
+    const cur = await currentRoleLight();
+    if (!cur) { showError('没有找到当前角色。请先在 RP-Hub 里打开一个角色对话。'); return; }
     if (!confirm(`冷存档「${cur.name}」？\n导出全部数据后从主库移除，可从“恢复最近冷存档”导回。`)) return;
     showError(''); $('status').textContent = '正在归档…';
     const r = await send({ cmd: 'cold', uuid: cur.uuid });
