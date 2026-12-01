@@ -46,6 +46,13 @@
     r.onerror = () => reject(r.error || new Error('读取失败: ' + key));
   });
 
+  // 只取全部 key（体积极小），再逐 key get。避免用游标时事务在 await 磁盘写入后失效。
+  const getAllKeys = (db) => new Promise((resolve, reject) => {
+    const r = db.transaction(MAIN_STORE, 'readonly').objectStore(MAIN_STORE).getAllKeys();
+    r.onsuccess = () => resolve(r.result || []);
+    r.onerror = () => reject(r.error || new Error('读取 key 失败'));
+  });
+
   const putVal = (db, key, value) => new Promise((resolve, reject) => {
     const tx = db.transaction(MAIN_STORE, 'readwrite');
     tx.objectStore(MAIN_STORE).put(value, key);
@@ -117,33 +124,77 @@
     return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
   }
 
-  // 把值拆成小片段写进 parts，绝不一次 JSON.stringify 整个巨型数组。
+  // 把值拆成小片段，绝不一次 JSON.stringify 整个巨型数组。
   // 542MB 的聊天数组若整体 stringify 会生成 5 亿字符的单字符串，逼近 V8 上限并撑爆内存。
-  function pushValue(parts, v) {
-    if (v === null || typeof v !== 'object') { parts.push(JSON.stringify(v)); return; }
+  // emit 版用于流式写入（片段直接落盘，不攒数组）；parts 版保留给导出到下载（Blob 需要数组）。
+  function pushValueEmit(emit, v) {
+    if (v === null || typeof v !== 'object') { emit(JSON.stringify(v)); return; }
     if (Array.isArray(v)) {
-      parts.push('[');
+      emit('[');
       for (let i = 0; i < v.length; i++) {
-        if (i) parts.push(',');
-        pushValue(parts, v[i]);   // 逐元素，每个片段都是小字符串
+        if (i) emit(',');
+        pushValueEmit(emit, v[i]);   // 逐元素，每个片段都是小字符串
       }
-      parts.push(']');
+      emit(']');
       return;
     }
     const keys = Object.keys(v);
-    parts.push('{');
+    emit('{');
     for (let i = 0; i < keys.length; i++) {
-      if (i) parts.push(',');
-      parts.push(JSON.stringify(keys[i]), ':');
-      pushValue(parts, v[keys[i]]);
+      if (i) emit(',');
+      emit(JSON.stringify(keys[i])); emit(':');
+      pushValueEmit(emit, v[keys[i]]);
     }
-    parts.push('}');
+    emit('}');
   }
 
-  function pushRecord(parts, key, value) {
-    parts.push('[', JSON.stringify(key), ',');
-    pushValue(parts, value);
-    parts.push(']\n');
+  function pushRecordEmit(emit, key, value) {
+    emit('['); emit(JSON.stringify(key)); emit(',');
+    pushValueEmit(emit, value);
+    emit(']\n');
+  }
+
+  const pushValue = (parts, v) => pushValueEmit((s) => parts.push(s), v);
+  const pushRecord = (parts, key, value) => pushRecordEmit((s) => parts.push(s), key, value);
+
+  // 流式写入器：片段攒到 ~1MB 就落盘，内存里始终只保留一小段，不再攒完整 parts 数组。
+  // 写入串行化，保证顺序；flush() 等待全部落盘后再关闭文件。
+  function makeStreamWriter(writable, threshold = 1_000_000) {
+    let buf = [], size = 0;
+    let chain = Promise.resolve();
+    const emit = (part) => {
+      buf.push(part);
+      size += part.length;
+      if (size >= threshold) {
+        const chunk = buf.join('');
+        buf = []; size = 0;
+        chain = chain.then(() => writable.write(chunk));
+      }
+    };
+    emit.flush = async () => {
+      if (buf.length) {
+        const chunk = buf.join('');
+        buf = []; size = 0;
+        chain = chain.then(() => writable.write(chunk));
+      }
+      await chain;
+    };
+    return emit;
+  }
+
+  // 逐 key 读取并流式写入一个 writable，返回记录数。
+  // 关键：一次只把一条记录读进内存，序列化后立即落盘并释放，峰值不再随数据库总体积增长。
+  async function streamAllToWritable(writable, db) {
+    const emit = makeStreamWriter(writable);
+    let count = 0;
+    const keys = await getAllKeys(db);
+    for (const key of keys) {
+      const value = await getVal(db, key);
+      pushRecordEmit(emit, key, value);
+      count++;
+    }
+    await emit.flush();
+    return count;
   }
 
   async function collectLines() {
@@ -226,9 +277,15 @@
     if (!(await ensurePermission(dir, 'readwrite', !silent))) {
       return { ok: false, msg: '文件夹权限被拒绝，请点“设置文件夹”重新授权' };
     }
-    const { parts, count } = await collectLines();
     const name = `RPHub-${stamp()}.jsonl`;
-    await writeLinesToHandle(dir, parts, name);
+    const db = await openDb(MAIN_DB);
+    let count = 0;
+    try {
+      const fh = await dir.getFileHandle(name, { create: true });
+      const writable = await fh.createWritable();
+      try { count = await streamAllToWritable(writable, db); }
+      finally { await writable.close(); }
+    } finally { db.close(); }
     const removed = await rotateBackups(dir);
     return { ok: true, count, name, folder: dir.name, removed };
   }
@@ -418,32 +475,37 @@
     const pre = await backupToFolder({ silent: true });
     if (!pre.ok) throw new Error('归档前备份失败：' + pre.msg);
 
+    // 边读边写：只把 key 留作后续删除，value 序列化后立即落盘释放。
+    // 原先把所有记录连同那条 542MB 聊天一起攒进内存，再叠加序列化片段，是冷存档崩溃的根源。
+    let card, name, keysToDelete = [];
     const db = await openDb(MAIN_DB);
-    let records, card;
     try {
       const chars = await getVal(db, 'rp_hub_characters');
       if (!Array.isArray(chars)) throw new Error('未找到角色卡数组');
       const idx = chars.findIndex(c => c && c.uuid === uuid);
       if (idx < 0) throw new Error('未找到该角色卡');
       card = chars[idx];
-      const scopes = await scopeIdsFor(db, uuid);
-      records = [];
-      for (const scope of scopes) {
-        for (const name of SCOPED_NAMES) {
-          const key = `rp_hub_${name}_${scope}`;
-          const value = await getVal(db, key);
-          if (value !== undefined) records.push([key, value]);
-        }
-      }
-      records.push(['__character_card__', card]);
-    } finally { db.close(); }
+      name = `RPHub-cold-${safeName(card.name)}-${uuid.slice(0, 8)}-${stamp()}.jsonl`;
 
-    const name = `RPHub-cold-${safeName(card.name)}-${uuid.slice(0, 8)}-${stamp()}.jsonl`;
-    const parts = [];
-    // 必须走 pushRecord 逐元素拆分：整条 542MB 聊天若一次 JSON.stringify
-    // 会生成 5 亿字符的单字符串，直接抛 "Invalid string length"（V8 上限）。
-    for (const rec of records) pushRecord(parts, rec[0], rec[1]);
-    await writeLinesToHandle(dir, parts, name);
+      const fh = await dir.getFileHandle(name, { create: true });
+      const writable = await fh.createWritable();
+      const emit = makeStreamWriter(writable);
+      try {
+        const scopes = await scopeIdsFor(db, uuid);
+        for (const scope of scopes) {
+          for (const n of SCOPED_NAMES) {
+            const key = `rp_hub_${n}_${scope}`;
+            const value = await getVal(db, key);
+            if (value !== undefined) {
+              pushRecordEmit(emit, key, value);
+              keysToDelete.push(key);
+            }
+          }
+        }
+        pushRecordEmit(emit, '__character_card__', card);
+        await emit.flush();
+      } finally { await writable.close(); }
+    } finally { db.close(); }
 
     // 覆盖同角色的旧冷存档：必须先写新文件成功再删旧档，避免中途失败导致无档可恢复。
     // 用 uuid 前 8 位 + 时间戳后缀锚定，避免误删其他角色（角色名里可能含连字符）。
@@ -464,8 +526,7 @@
     try {
       const chars = await getVal(db2, 'rp_hub_characters');
       const removedIdx = idxOf(chars, uuid);
-      for (const [key] of records) {
-        if (key === '__character_card__') continue;
+      for (const key of keysToDelete) {
         await delVal(db2, key);
         removedKeys++;
       }
