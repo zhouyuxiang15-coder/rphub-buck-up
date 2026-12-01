@@ -440,7 +440,9 @@
 
     const name = `RPHub-cold-${safeName(card.name)}-${uuid.slice(0, 8)}-${stamp()}.jsonl`;
     const parts = [];
-    for (const rec of records) parts.push(JSON.stringify(rec), '\n');
+    // 必须走 pushRecord 逐元素拆分：整条 542MB 聊天若一次 JSON.stringify
+    // 会生成 5 亿字符的单字符串，直接抛 "Invalid string length"（V8 上限）。
+    for (const rec of records) pushRecord(parts, rec[0], rec[1]);
     await writeLinesToHandle(dir, parts, name);
 
     // 覆盖同角色的旧冷存档：必须先写新文件成功再删旧档，避免中途失败导致无档可恢复。
