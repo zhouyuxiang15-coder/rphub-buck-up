@@ -700,8 +700,17 @@
 
     const switchPage = async (to) => {
       try {
-        const r = await new Promise((resolve) => chrome.runtime.sendMessage({ cmd: 'switch', to }, resolve));
-        if (!r || !r.ok) { msg('切换失败：' + ((r && r.msg) || '无响应'), true); return; }
+        const r = await new Promise((resolve) => {
+          chrome.runtime.sendMessage({ cmd: 'switch', to }, (reply) => {
+            const err = chrome.runtime.lastError && chrome.runtime.lastError.message;
+            resolve(err ? { ok: false, msg: err } : reply);
+          });
+        });
+        if (!r || !r.ok) {
+          msg('切换失败：' + ((r && r.msg) || '无响应')
+            + '\n请确认扩展已重新加载为 v2.2.3 或更高版本（background 已注册）', true);
+          return;
+        }
         const name = to === 'hub' ? 'RP-Hub 正页' : '404 工作页';
         msg(`已打开${name}${r.closed ? `，关闭了 ${r.closed} 个${to === 'hub' ? '工作页' : '正页'}` : ''}`);
       } catch (e) { msg('切换失败：' + e.message, true); }

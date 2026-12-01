@@ -42,8 +42,11 @@ document.addEventListener('DOMContentLoaded', () => {
   refresh();
   const switchPage = (to) => {
     chrome.runtime.sendMessage({ cmd: 'switch', to }, (r) => {
-      if (!r || !r.ok) showError('切换失败：' + ((r && r.msg) || '无响应'));
-      window.close();
+      const err = chrome.runtime.lastError && chrome.runtime.lastError.message;
+      if (err || !r || !r.ok) {
+        showError('切换失败：' + (err || (r && r.msg) || '无响应')
+          + '\n请确认扩展已重新加载为 v2.2.3 或更高版本');
+      } else window.close();
     });
   };
   $('tohub').onclick = () => switchPage('hub');
