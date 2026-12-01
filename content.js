@@ -9,6 +9,7 @@
   const MAIN_STORE = 'store';
   const PANEL_ID = 'rph-vault-panel';
   const HUB_URL = 'https://sta1n156.github.io/RP-Hub/';
+  const WORK_URL = 'https://sta1n156.github.io/';
   const AUTO_KEY = 'rph_vault_auto';
   const AUTO_MS = 30 * 60 * 1000;
   const KEEP = 3;                       // 备份轮转：保留最近 3 份
@@ -638,6 +639,7 @@
       #${PANEL_ID} button.restore{background:#2b5773;border-color:#3b6f90}
       #${PANEL_ID} button.warn{background:#4a3a2c;border-color:#6a5038}
       #${PANEL_ID} button.home{background:#5a3f66;border-color:#79548a}
+      #${PANEL_ID} button.work{background:#2b5773;border-color:#3b6f90}
       #${PANEL_ID} .msg{font-size:11px;margin-top:8px;min-height:15px;color:#8fd0a8;word-break:break-all;white-space:pre-line}
       #${PANEL_ID} .msg.err{color:#ff9a9a}
       #${PANEL_ID} .ft{font-size:10px;color:#7c858d;margin-top:8px;border-top:1px solid #333a41;padding-top:7px}
@@ -658,7 +660,10 @@
       <div class="hd" id="rph-vault-hd"><span>RP-Hub 数据保险箱</span><span id="rph-vault-toggle">−</span></div>
       <div class="bd" id="rph-vault-bd">
         <div class="st" id="rph-vault-st">读取状态中…</div>
-        <button class="home" id="rph-home" title="新标签打开 RP-Hub 正页，本页不受影响">↩ 返回 RP-Hub 正页（新标签）</button>
+        <div class="row">
+          <button class="home" id="rph-tohub" title="打开 RP-Hub 正页，自动关闭 404 工作页">↩ RP-Hub 正页</button>
+          <button class="work" id="rph-towork" title="打开 404 工作页，自动关闭 RP-Hub 正页">▤ 404 工作页</button>
+        </div>
         <button class="main" id="rph-bk">一键备份到文件夹</button>
         <button class="restore" id="rph-rs">一键恢复（最新备份）</button>
         <button id="rph-files">管理备份文件</button>
@@ -693,7 +698,16 @@
     const busy = (on) => { ids.forEach((id) => { $(id).disabled = on; }); };
     let roleCache = [];
 
-    $('rph-home').onclick = () => { window.open(HUB_URL, '_blank', 'noopener'); };
+    const switchPage = async (to) => {
+      try {
+        const r = await new Promise((resolve) => chrome.runtime.sendMessage({ cmd: 'switch', to }, resolve));
+        if (!r || !r.ok) { msg('切换失败：' + ((r && r.msg) || '无响应'), true); return; }
+        const name = to === 'hub' ? 'RP-Hub 正页' : '404 工作页';
+        msg(`已打开${name}${r.closed ? `，关闭了 ${r.closed} 个${to === 'hub' ? '工作页' : '正页'}` : ''}`);
+      } catch (e) { msg('切换失败：' + e.message, true); }
+    };
+    $('rph-tohub').onclick = () => switchPage('hub');
+    $('rph-towork').onclick = () => switchPage('work');
 
     $('rph-vault-hd').onclick = () => {
       const bd = $('rph-vault-bd');
@@ -828,11 +842,11 @@
     $('rph-cold').onclick = async () => {
       const cur = await resolveCurrent();
       if (!cur) { msg('没有找到当前角色。请在 RP-Hub 里先打开一个角色对话，再回来操作。', true); return; }
-      if (!confirm(`冷存档「${cur.name}」？\n会导出该角色全部数据到独立文件，然后从主库移除。\n可从“恢复最近冷存档”导回。\n\n【重要】请先关闭 RP-Hub 正页、只留本 404 页操作，避免内存叠加导致崩溃。\n归档完成后可点面板顶部的“返回 RP-Hub 正页”一键回去。`)) return;
+      if (!confirm(`冷存档「${cur.name}」？\n会导出该角色全部数据到独立文件，然后从主库移除。\n可从“恢复最近冷存档”导回。\n\n【重要】请先关闭 RP-Hub 正页、只留本 404 页操作，避免内存叠加导致崩溃。\n归档完成后可点面板顶部的“↩ RP-Hub 正页”，会自动关掉本 404 页。`)) return;
       busy(true); msg('正在归档…');
       try {
         const r = await coldArchive(cur.uuid);
-        msg(`归档完成：${r.name}\n移除 ${r.removedKeys} 项数据。${r.replaced.length ? `\n已覆盖该角色的 ${r.replaced.length} 份旧冷存档。` : ''}\n完整备份：${r.pre.name}\n\n可以点上方“↩ 返回 RP-Hub 正页”继续玩。`);
+        msg(`归档完成：${r.name}\n移除 ${r.removedKeys} 项数据。${r.replaced.length ? `\n已覆盖该角色的 ${r.replaced.length} 份旧冷存档。` : ''}\n完整备份：${r.pre.name}\n\n点上方“↩ RP-Hub 正页”可自动关掉 404 页继续玩。`);
         invalidateRoles();
         roleCache = await listRolesLight();   // 轻量刷新，避免刚归档完又吞一遍大数组
       } catch (e) { msg('归档失败：' + e.message, true); }

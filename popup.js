@@ -1,6 +1,7 @@
 const $ = (id) => document.getElementById(id);
 const SITE = 'https://sta1n156.github.io/';
 const HUB_URL = 'https://sta1n156.github.io/RP-Hub/';
+const WORK_URL = 'https://sta1n156.github.io/';
 
 async function tab() {
   const [t] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -39,7 +40,14 @@ async function currentRoleLight() {
 
 document.addEventListener('DOMContentLoaded', () => {
   refresh();
-  $('home').onclick = () => { chrome.tabs.create({ url: HUB_URL }); window.close(); };
+  const switchPage = (to) => {
+    chrome.runtime.sendMessage({ cmd: 'switch', to }, (r) => {
+      if (!r || !r.ok) showError('切换失败：' + ((r && r.msg) || '无响应'));
+      window.close();
+    });
+  };
+  $('tohub').onclick = () => switchPage('hub');
+  $('towork').onclick = () => switchPage('work');
   $('bk').onclick = async () => {
     showError(''); $('status').textContent = '正在备份…';
     const r = await send({ cmd: 'backup' });
@@ -93,11 +101,11 @@ document.addEventListener('DOMContentLoaded', () => {
   $('cold').onclick = async () => {
     const cur = await currentRoleLight();
     if (!cur) { showError('没有找到当前角色。请先在 RP-Hub 里打开一个角色对话。'); return; }
-    if (!confirm(`冷存档「${cur.name}」？\n导出全部数据后从主库移除，可从“恢复最近冷存档”导回。\n\n【重要】请先关闭 RP-Hub 正页、只留 404 页操作，避免内存叠加导致崩溃。\n归档完成后可点面板/弹窗的“返回 RP-Hub 正页”一键回去。`)) return;
+    if (!confirm(`冷存档「${cur.name}」？\n导出全部数据后从主库移除，可从“恢复最近冷存档”导回。\n\n【重要】请先关闭 RP-Hub 正页、只留 404 页操作，避免内存叠加导致崩溃。\n归档完成后点“↩ RP-Hub 正页”，会自动关掉 404 页。`)) return;
     showError(''); $('status').textContent = '正在归档…';
     const r = await send({ cmd: 'cold', uuid: cur.uuid });
     if (r && r.ok) {
-      $('status').textContent = `归档完成：${r.name}\n移除 ${r.removed} 项数据${r.replaced ? `\n已覆盖 ${r.replaced} 份旧冷存档` : ''}\n\n可点上方“返回 RP-Hub 正页”继续玩。`;
+      $('status').textContent = `归档完成：${r.name}\n移除 ${r.removed} 项数据${r.replaced ? `\n已覆盖 ${r.replaced} 份旧冷存档` : ''}\n\n点上方“↩ RP-Hub 正页”可自动关掉 404 页继续玩。`;
       rolesCache = (await send({ cmd: 'rolesLight' })).roles;   // 轻量刷新，避免重复统计几百 MB 聊天
     }
     refresh();
