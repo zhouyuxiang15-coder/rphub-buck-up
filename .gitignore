@@ -2,3 +2,6 @@
 backup/
 *.jsonl
 *.log
+
+# 项目交接文档仅本地使用，不推送
+PROJECT_SUMMARY.md

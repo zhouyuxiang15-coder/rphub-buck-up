@@ -84,7 +84,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (r && r.ok) {
       const total = r.changes.reduce((a, c) => a + (c.before - c.after), 0);
       $('status').textContent = `完成：删除 ${total} 条旧消息，完整备份 ${r.backup}`;
-      rolesCache = (await send({ cmd: 'roles' })).roles;
+      rolesCache = (await send({ cmd: 'rolesLight' })).roles;   // 轻量刷新，避免重复统计几百 MB 聊天
     }
     refresh();
   };
@@ -96,15 +96,15 @@ document.addEventListener('DOMContentLoaded', () => {
     const r = await send({ cmd: 'cold', uuid: cur.uuid });
     if (r && r.ok) {
       $('status').textContent = `归档完成：${r.name}\n移除 ${r.removed} 项数据`;
-      rolesCache = (await send({ cmd: 'roles' })).roles;
+      rolesCache = (await send({ cmd: 'rolesLight' })).roles;   // 轻量刷新，避免重复统计几百 MB 聊天
     }
     refresh();
   };
   $('coldrs').onclick = async () => {
-    if (!confirm('恢复最近的冷存档？角色卡会加回列表。')) return;
-    showError(''); $('status').textContent = '正在恢复…';
+    if (!confirm('恢复最近的冷存档？角色卡会加回列表。\n大聊天解析时页面可能短暂无响应，请勿关闭页面。')) return;
+    showError(''); $('status').textContent = '正在恢复…（大文件可能需十几秒，请勿关闭页面）';
     const r = await send({ cmd: 'coldRestore' });
-    if (r && r.ok) $('status').textContent = `恢复完成：${r.count} 项，来自 ${r.name}`;
+    if (r && r.ok) $('status').textContent = `恢复完成：${r.count} 项${r.failed ? `（失败 ${r.failed} 项）` : ''}，来自 ${r.name}`;
     refresh();
   };
 });

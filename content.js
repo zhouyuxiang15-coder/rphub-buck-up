@@ -303,7 +303,7 @@
 
   const idxOf = (chars, uuid) => Array.isArray(chars) ? chars.findIndex(c => c && c.uuid === uuid) : -1;
 
-  // 轻量：只读角色卡 + last_active_char，不碰聊天大数组
+  // 轻量：只读角色卡 + rp_hub_last_active_char，不碰聊天大数组
   async function listRolesLight() {
     if (roleListCache && Date.now() - roleListAt < ROLES_TTL) return roleListCache;
     const db = await openDb(MAIN_DB);
@@ -457,17 +457,24 @@
       const next = (chars || []).filter(c => !c || c.uuid !== uuid);
       await putVal(db2, 'rp_hub_characters', next);
 
-      const last = await getVal(db2, 'last_active_char');
+      const last = await getVal(db2, 'rp_hub_last_active_char');
       if (Number.isInteger(last)) {
-        if (removedIdx === last || next.length === 0) await delVal(db2, 'last_active_char');
-        else if (removedIdx < last) await putVal(db2, 'last_active_char', last - 1);
+        if (removedIdx === last || next.length === 0) await delVal(db2, 'rp_hub_last_active_char');
+        else if (removedIdx < last) await putVal(db2, 'rp_hub_last_active_char', last - 1);
       }
     } finally { db2.close(); }
 
     return { name, removedKeys, pre };
   }
 
-  async function restoreColdArchive() {
+  // 流式恢复：边读边解析边写库，不在内存里堆整个冷存档。
+  // onProgress 用于把「正在解析大记录」等提示实时写回面板，避免用户以为页面死了。
+  async function restoreColdArchive(onProgress) {
+    const report = (s) => { try { if (onProgress) onProgress(s); } catch (_) { } };
+    // setTimeout(0) 是宏任务，能让浏览器先把进度文字画出来再继续干活
+    const yieldUI = () => new Promise(r => setTimeout(r, 0));
+    const BIG_LINE = 50 * 1024 * 1024;   // 超过 50 MB 的行视为巨型聊天记录
+
     const dir = await getDirHandle();
     if (!dir) throw new Error('请先设置备份文件夹');
     if (!(await ensurePermission(dir, 'read', true))) throw new Error('文件夹权限被拒绝');
@@ -477,33 +484,52 @@
     }
     if (!latest) throw new Error('文件夹里没有 RPHub-cold-*.jsonl 冷存档');
 
+    report('打开冷存档…');
     const file = await latest.handle.getFile();
-    const rows = [];
+    const db = await openDb(MAIN_DB, 1, (d) => {
+      if (!d.objectStoreNames.contains(MAIN_STORE)) d.createObjectStore(MAIN_STORE);
+    });
     const reader = file.stream().getReader();
     const decoder = new TextDecoder('utf-8');
-    let tail = '';
+    let tail = '', cardRow = null, ok = 0, failed = 0, processed = 0;
+
+    const commitLine = async (line) => {
+      if (!line.trim()) return;
+      let row;
+      try { row = JSON.parse(line); }
+      catch (e) { failed++; return; }
+      if (row[0] === '__character_card__') { cardRow = row; return; }
+      try { await putVal(db, row[0], row[1]); ok++; }
+      catch (e) { failed++; }
+    };
+    const commitWithProgress = async (line) => {
+      if (!line.trim()) return;
+      if (line.length > BIG_LINE) {
+        report(`正在解析大记录（约 ${Math.round(line.length / 1048576)} MB），页面可能短暂无响应…`);
+        await yieldUI();           // 先把提示画出来，再同步解析
+      }
+      await commitLine(line);
+      processed++;
+      if (processed % 5 === 0) { report(`已写入 ${processed} 条…`); await yieldUI(); }
+    };
+
     try {
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
         const text = tail + decoder.decode(value, { stream: true });
-        const lines = text.split('\n');
-        tail = lines.pop();
-        for (const line of lines) if (line.trim()) rows.push(JSON.parse(line));
+        let start = 0, idx;
+        while ((idx = text.indexOf('\n', start)) >= 0) {
+          await commitWithProgress(text.slice(start, idx));
+          start = idx + 1;
+        }
+        tail = text.slice(start);
       }
-      const last = tail + decoder.decode();
-      if (last.trim()) rows.push(JSON.parse(last));
-    } catch (e) { throw new Error('冷存档解析失败：' + e.message); }
+      await commitWithProgress(tail + decoder.decode());
+      if (!cardRow) throw new Error('冷存档缺少角色卡，文件可能损坏');
 
-    const cardRow = rows.find(r => r[0] === '__character_card__');
-    const dataRows = rows.filter(r => r[0] !== '__character_card__');
-    if (!cardRow) throw new Error('冷存档缺少角色卡，文件可能损坏');
-
-    const db = await openDb(MAIN_DB, 1, (d) => {
-      if (!d.objectStoreNames.contains(MAIN_STORE)) d.createObjectStore(MAIN_STORE);
-    });
-    try {
-      for (const [k, v] of dataRows) await putVal(db, k, v);
+      report('正在更新角色列表…');
+      await yieldUI();
       const chars = await getVal(db, 'rp_hub_characters');
       const next = Array.isArray(chars) ? chars.slice() : [];
       const existing = idxOf(next, cardRow[1] && cardRow[1].uuid);
@@ -511,7 +537,7 @@
       else next.push(cardRow[1]);
       await putVal(db, 'rp_hub_characters', next);
     } finally { db.close(); }
-    return { name: latest.name, count: dataRows.length + 1 };
+    return { name: latest.name, count: ok + 1, failed };
   }
 
   // ---------- UI ----------
@@ -713,7 +739,7 @@
         const total = r.changes.reduce((a, c) => a + (c.before - c.after), 0);
         msg(`完成：删除 ${total} 条旧消息，涉及 ${r.changes.length} 个 scope。\n完整备份：${r.pre.name}`);
         invalidateRoles();
-        roleCache = await listRoles(true);
+        roleCache = await listRolesLight();   // 轻量刷新，避免刚裁剪完又吞一遍大数组
       } catch (e) { msg('裁剪失败：' + e.message, true); }
       finally { busy(false); refreshStatus(); }
     };
@@ -727,19 +753,21 @@
         const r = await coldArchive(cur.uuid);
         msg(`归档完成：${r.name}\n移除 ${r.removedKeys} 项数据。\n完整备份：${r.pre.name}`);
         invalidateRoles();
-        roleCache = await listRoles(true);
+        roleCache = await listRolesLight();   // 轻量刷新，避免刚归档完又吞一遍大数组
       } catch (e) { msg('归档失败：' + e.message, true); }
       finally { busy(false); refreshStatus(); }
     };
 
     $('rph-coldrs').onclick = async () => {
-      if (!confirm('恢复最近的冷存档？角色卡会加回当前角色列表。')) return;
+      if (!confirm('恢复最近的冷存档？角色卡会加回当前角色列表。\n大聊天解析时页面可能短暂无响应，属正常现象。')) return;
       busy(true); msg('正在恢复冷存档…');
       try {
-        const r = await restoreColdArchive();
-        msg(`恢复完成：${r.count} 项，来自 ${r.name}\n请刷新页面确认。`);
+        // 传 msg 作为进度回调，让用户看到「正在解析大记录」而不是以为页面死了
+        const r = await restoreColdArchive(msg);
+        msg(`恢复完成：${r.count} 项${r.failed ? `（失败 ${r.failed} 项）` : ''}，来自 ${r.name}\n请刷新页面确认。`);
         invalidateRoles();
-        roleCache = await listRoles(true);
+        // 只做轻量刷新：listRoles(true) 会强制再读一遍几百 MB 的聊天数组，造成二次卡顿
+        roleCache = await listRolesLight();
       } catch (e) { msg('恢复失败：' + e.message, true); }
       finally { busy(false); refreshStatus(); }
     };
@@ -819,7 +847,7 @@
           case 'coldRestore': {
             const r = await restoreColdArchive();
             invalidateRoles();
-            sendResponse({ ok: true, name: r.name, count: r.count });
+            sendResponse({ ok: true, name: r.name, count: r.count, failed: r.failed });
             break;
           }
           case 'backup': { sendResponse(await backupToFolder()); break; }
