@@ -15,6 +15,7 @@
   button.main{background:#2f6b4f;border-color:#2f6b4f;color:#fff}
   button.restore{background:#2b5773;border-color:#2b5773;color:#fff}
   button.danger{background:#8c3a3a;border-color:#8c3a3a;color:#fff}
+  button.home{background:#5a3f66;border-color:#5a3f66;color:#fff}
   details{margin-top:10px;border-top:1px solid #e5ded7;padding-top:8px}
   summary{cursor:pointer;font-size:12px;color:#7b2d3a}
   .note{font-size:11px;color:#6b6560;margin-top:10px;line-height:1.6}
@@ -26,6 +27,7 @@
 <body>
   <h2>RP-Hub 数据保险箱</h2>
   <div id="status">读取中…</div>
+  <div class="row"><button class="home" id="home">↩ 返回 RP-Hub 正页</button></div>
   <div class="row"><button class="main" id="bk">一键备份</button><button class="restore" id="rs">一键恢复</button></div>
   <div class="row"><button id="dir">设置文件夹</button><button id="focus">打开页面面板</button></div>
   <details>
@@ -36,7 +38,7 @@
     <div class="row"><button id="coldrs">恢复最近冷存档</button></div>
   </details>
   <div class="note">
-    需要在 <b>https://sta1n156.github.io/</b> 页面上使用。自动保留最近 3 份备份，旧备份自动删除。
+    需要在 <b>https://sta1n156.github.io/</b> 页面上使用。冷存档请先关闭 RP-Hub 正页、只留 404 页操作；完成后点“返回 RP-Hub 正页”即可回去。自动保留最近 3 份备份，旧备份自动删除。
     裁剪 / 归档前会自动全量备份。备份文件含 API 密钥，请妥善保管。
   </div>
   <div class="note err" id="err"></div>

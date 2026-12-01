@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "RP-Hub 数据保险箱",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "RP-Hub 数据保险箱：一键备份/恢复、备份轮转（留3份）、按角色裁剪聊天、角色冷存档与恢复，流式处理超大记录。",
   "permissions": ["storage", "tabs"],
   "host_permissions": ["https://sta1n156.github.io/*"],
