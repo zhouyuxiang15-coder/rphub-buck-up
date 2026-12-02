@@ -26,10 +26,22 @@ RP-Hub 自带的「上传备份」会把整个数据库拼成一个巨型字符�
 
 ## 安装
 
+**方式一：下载 Releases（推荐）**
+
+到 [Releases 页面](https://github.com/zhouyuxiang15-coder/rphub-buck-up/releases) 下载最新的 `rphub-v*.zip`，解压到一个固定文件夹。下面从第 2 步开始操作。
+
+**方式二：从源码安装**
+
+克隆 / 下载本仓库到本地。
+
+**两者共同的后续步骤**
+
 1. 打开 `edge://extensions`（Chrome 为 `chrome://extensions`）
 2. 开启左下角 **开发人员模式**
-3. 点 **加载解包的扩展**，选择本仓库目录（含 `manifest.json` 的那一层）
+3. 点 **加载解包的扩展**，选择含 `manifest.json` 的那一层文件夹（Releases 解压后的文件夹 / 本仓库根目录）
 4. 工具栏出现「RP-Hub 数据保险箱」图标，即安装成功
+
+> 扩展更新后，到 `edge://extensions` 点一下该扩展的**重新加载**即可生效。Release zip 会随版本发布自动打包（GitHub Actions），只含扩展必需的 6 个文件，不含备份数据。
 
 ## 使用方法
 

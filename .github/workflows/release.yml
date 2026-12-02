@@ -1,0 +1,47 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify manifest version matches tag
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          VER=$(node -e "process.stdout.write(require('./manifest.json').version)")
+          echo "tag=$TAG manifest=$VER"
+          test "$TAG" = "$VER" || { echo "::error::Tag v$TAG does not match manifest version $VER"; exit 1; }
+
+      - name: Package extension
+        run: |
+          mkdir -p dist
+          cp manifest.json content.js popup.html popup.js background.js README.md dist/
+          cd dist
+          zip -r "../rphub-vault-${GITHUB_REF_NAME}.zip" .
+          cd ..
+          ls -lh rphub-vault-${GITHUB_REF_NAME}.zip
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: RP-Hub 数据保险箱 ${{ github.ref_name }}
+          body: |
+            浏览器扩展 **RP-Hub 数据保险箱** ${{ github.ref_name }}。
+
+            下载下方 `rphub-vault-${{ github.ref_name }}.zip`，解压后到 `edge://extensions` → 开启开发人员模式 → **加载解包的扩展**，选择解压后的文件夹即可。
+
+            详细使用说明见仓库 README。备份文件含 API 密钥，请勿外传。
+          files: rphub-vault-${{ github.ref_name }}.zip
+          generate_release_notes: true
+          draft: false
+          prerelease: false
