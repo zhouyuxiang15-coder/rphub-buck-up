@@ -306,7 +306,150 @@
     return { ok: true, count };
   }
 
-  async function restoreFromFolder() {
+  // ---------- 增量 JSONL 解析 ----------
+  // 关键：一条聊天记录是 JSONL 里的一整行，可达 6 亿+ 字符，超过 V8 单字符串上限（约 5.37 亿）。
+  // 旧实现把行内片段 join 成整行再 JSON.parse，必抛 Invalid string length。
+  // 这里用状态机逐字符喂入，只有当前 token 留在缓冲，整行从不以单个字符串存在。
+  function createRowParser(onRow) {
+    const frames = [];
+    let tok = 'none', buf = '', esc = false, strIsKey = false;
+    let rootDone = false, rootValue;
+
+    const deliver = (v) => {
+      if (!frames.length) { rootValue = v; rootDone = true; return; }
+      const f = frames[frames.length - 1];
+      if (f.kind === 'arr') { f.val.push(v); f.phase = 1; }
+      else { f.val[f.key] = v; f.phase = 3; f.key = null; }
+    };
+    const finishToken = () => {
+      let v;
+      if (tok === 'str') {
+        // 多数字符串（聊天正文等）没有转义，buf 本身就是内容，直接用；
+        // 含 \ 的才交给 JSON.parse 解码转义序列。省掉上万次原生 parse 调用。
+        v = buf.indexOf('\\') >= 0 ? JSON.parse('"' + buf + '"') : buf;
+      } else if (tok === 'num') v = Number(buf);            // 数字：避免每次 JSON.parse
+      else if (buf === 'true') v = true;
+      else if (buf === 'false') v = false;
+      else v = null;                                       // null
+      tok = 'none'; buf = '';
+      if (strIsKey) {
+        strIsKey = false;
+        const f = frames[frames.length - 1];
+        f.key = v; f.phase = 1;
+      } else deliver(v);
+    };
+    const startValue = (c) => {
+      if (c === '{') { frames.push({ kind: 'obj', val: {}, phase: 0, key: null }); return; }
+      if (c === '[') { frames.push({ kind: 'arr', val: [], phase: 0 }); return; }
+      if (c === '"') { tok = 'str'; buf = ''; esc = false; return; }
+      if ((c >= '0' && c <= '9') || c === '-') { tok = 'num'; buf = c; return; }
+      if (c === 't' || c === 'f' || c === 'n') { tok = 'lit'; buf = c; return; }
+      throw new Error('非法 JSON 字符：' + JSON.stringify(c));
+    };
+    const feed = (str) => {
+      const L = str.length;
+      let i = 0;
+      while (i < L) {
+        const c = str[i], cc = str.charCodeAt(i);
+
+        if (tok === 'str') {
+          if (esc) { buf += c; esc = false; i++; continue; }
+          // 字符串正文占绝大多数字符：用 indexOf 一次跳到下一个 " 或 \，避免逐字符拼接
+          const q = str.indexOf('\\', i), e = str.indexOf('"', i);
+          let pos, isEsc;
+          if (e >= 0 && (q < 0 || e < q)) { pos = e; isEsc = false; }
+          else if (q >= 0) { pos = q; isEsc = true; }
+          else { buf += str.slice(i); i = L; break; }   // 延续到下一个 chunk
+          buf += str.slice(i, pos);
+          i = pos;
+          if (isEsc) { buf += '\\'; esc = true; i++; } else { finishToken(); i++; }
+          continue;
+        }
+
+        if (tok === 'num' || tok === 'lit') {
+          // 空白 / 逗号 / 数组结束 / 对象结束：先收尾，再回头处理这个字符
+          if (cc === 32 || cc === 10 || cc === 13 || cc === 9 || cc === 44 || cc === 93 || cc === 125) {
+            finishToken(); continue;
+          }
+          buf += c; i++; continue;
+        }
+
+        i++;
+        if (cc === 32 || cc === 10 || cc === 13 || cc === 9) continue;
+        if (rootDone) continue;
+        if (!frames.length) { startValue(c); continue; }
+        const f = frames[frames.length - 1];
+        if (f.kind === 'arr') {
+          if (f.phase === 0) {
+            if (cc === 93) { frames.pop(); deliver(f.val); }
+            else startValue(c);
+          } else if (cc === 44) f.phase = 0;
+          else if (cc === 93) { frames.pop(); deliver(f.val); }
+          continue;
+        }
+        // 对象：0=期待键或 }，1=期待冒号，2=期待值，3=期待逗号或 }
+        if (f.phase === 0) {
+          if (cc === 125) { frames.pop(); deliver(f.val); }
+          else if (cc === 34) { tok = 'str'; buf = ''; esc = false; strIsKey = true; }
+        } else if (f.phase === 1) {
+          if (cc === 58) f.phase = 2;
+        } else if (f.phase === 2) startValue(c);
+        else if (f.phase === 3) {
+          if (cc === 44) f.phase = 0;
+          else if (cc === 125) { frames.pop(); deliver(f.val); }
+        }
+      }
+    };
+    const reset = () => {
+      frames.length = 0; tok = 'none'; buf = ''; esc = false;
+      strIsKey = false; rootDone = false; rootValue = undefined;
+    };
+    const endRow = () => {
+      if (tok !== 'none') { try { finishToken(); } catch (_) { } }
+      if (rootDone) { const v = rootValue; reset(); onRow(v); }
+      else reset();
+    };
+    return { feed, endRow };
+  }
+
+  // 按 \n 切行（按字节边界处理，UTF-8 解码交给 TextDecoder），逐行交给增量解析器。
+  // onRow 可能异步写库，用 pending 链保证顺序，避免一次性攒多行对象在内存里。
+  async function streamJsonl(fileHandle, onRow, onProgress) {
+    const report = (s) => { try { if (onProgress) onProgress(s); } catch (_) { } };
+    const yieldUI = () => new Promise(r => setTimeout(r, 0));
+    const file = await fileHandle.getFile();
+    const reader = file.stream().getReader();
+    const decoder = new TextDecoder('utf-8');
+    let pending = Promise.resolve();
+    const parser = createRowParser((row) => {
+      pending = pending.then(() => onRow(row)).catch(() => { });
+    });
+    let lines = 0, chunks = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const text = decoder.decode(value, { stream: true });
+        let start = 0, idx;
+        // 用 indexOf 批量定位换行，避免逐字符扫 6 亿次
+        while ((idx = text.indexOf('\n', start)) >= 0) {
+          if (idx > start) parser.feed(text.slice(start, idx));
+          parser.endRow();
+          start = idx + 1; lines++;
+          await yieldUI();   // 行结束让出 UI
+        }
+        if (start < text.length) parser.feed(text.slice(start));
+        if (lines) { report(`已解析 ${lines} 行…`); lines = 0; }
+        // 长行内部每 64 个 chunk 让出一次，避免页面长时间无响应
+        if (++chunks % 64 === 0) await yieldUI();
+      }
+      parser.feed(decoder.decode());
+      parser.endRow();
+      await pending;
+    } finally { reader.releaseLock(); }
+  }
+
+  async function restoreFromFolder(onProgress) {
     const dir = await getDirHandle();
     if (!dir) return { ok: false, msg: '请先点“设置文件夹”' };
     if (!(await ensurePermission(dir, 'read', true))) return { ok: false, msg: '文件夹权限被拒绝' };
@@ -317,40 +460,21 @@
     }
     if (!latest) return { ok: false, msg: '文件夹里没有 RPHub-*.jsonl 备份' };
 
-    return await restoreFromFileHandle(latest.handle, latest.name);
+    return await restoreFromFileHandle(latest.handle, latest.name, onProgress);
   }
 
-  async function restoreFromFileHandle(fileHandle, label) {
+  async function restoreFromFileHandle(fileHandle, label, onProgress) {
     const file = await fileHandle.getFile();
     const db = await openDb(MAIN_DB, 1, (d) => {
       if (!d.objectStoreNames.contains(MAIN_STORE)) d.createObjectStore(MAIN_STORE);
     });
-    const reader = file.stream().getReader();
-    const decoder = new TextDecoder('utf-8');
-    let parts = [], ok = 0, failed = 0;
+    let ok = 0, failed = 0;
     try {
-      const commitLine = async (line) => {
-        try {
-          if (!line.trim()) return;
-          const [k, v] = JSON.parse(line);
-          await putVal(db, k, v);
-          ok++;
-        } catch (e) { failed++; }
-      };
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        const text = decoder.decode(value, { stream: true });
-        let start = 0, idx;
-        while ((idx = text.indexOf('\n', start)) >= 0) {
-          parts.push(text.slice(start, idx));
-          await commitLine(parts.join(''));
-          parts = [];
-          start = idx + 1;
-        }
-        if (start < text.length) parts.push(text.slice(start));
-      }
-      await commitLine(decoder.decode() + parts.join(''));
+      await streamJsonl(fileHandle, async (row) => {
+        if (!Array.isArray(row) || row.length < 2 || typeof row[0] !== 'string') { failed++; return; }
+        try { await putVal(db, row[0], row[1]); ok++; }
+        catch (e) { failed++; }
+      }, onProgress);
     } finally { db.close(); }
     return { ok: true, count: ok, failed, label: label || file.name };
   }
@@ -551,7 +675,6 @@
     const report = (s) => { try { if (onProgress) onProgress(s); } catch (_) { } };
     // setTimeout(0) 是宏任务，能让浏览器先把进度文字画出来再继续干活
     const yieldUI = () => new Promise(r => setTimeout(r, 0));
-    const BIG_LINE = 50 * 1024 * 1024;   // 超过 50 MB 的行视为巨型聊天记录
 
     const dir = await getDirHandle();
     if (!dir) throw new Error('请先设置备份文件夹');
@@ -563,47 +686,18 @@
     if (!latest) throw new Error('文件夹里没有 RPHub-cold-*.jsonl 冷存档');
 
     report('打开冷存档…');
-    const file = await latest.handle.getFile();
     const db = await openDb(MAIN_DB, 1, (d) => {
       if (!d.objectStoreNames.contains(MAIN_STORE)) d.createObjectStore(MAIN_STORE);
     });
-    const reader = file.stream().getReader();
-    const decoder = new TextDecoder('utf-8');
-    let tail = '', cardRow = null, ok = 0, failed = 0, processed = 0;
-
-    const commitLine = async (line) => {
-      if (!line.trim()) return;
-      let row;
-      try { row = JSON.parse(line); }
-      catch (e) { failed++; return; }
-      if (row[0] === '__character_card__') { cardRow = row; return; }
-      try { await putVal(db, row[0], row[1]); ok++; }
-      catch (e) { failed++; }
-    };
-    const commitWithProgress = async (line) => {
-      if (!line.trim()) return;
-      if (line.length > BIG_LINE) {
-        report(`正在解析大记录（约 ${Math.round(line.length / 1048576)} MB），页面可能短暂无响应…`);
-        await yieldUI();           // 先把提示画出来，再同步解析
-      }
-      await commitLine(line);
-      processed++;
-      if (processed % 5 === 0) { report(`已写入 ${processed} 条…`); await yieldUI(); }
-    };
+    let cardRow = null, ok = 0, failed = 0;
 
     try {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        const text = tail + decoder.decode(value, { stream: true });
-        let start = 0, idx;
-        while ((idx = text.indexOf('\n', start)) >= 0) {
-          await commitWithProgress(text.slice(start, idx));
-          start = idx + 1;
-        }
-        tail = text.slice(start);
-      }
-      await commitWithProgress(tail + decoder.decode());
+      await streamJsonl(latest.handle, async (row) => {
+        if (!Array.isArray(row) || row.length < 2 || typeof row[0] !== 'string') { failed++; return; }
+        if (row[0] === '__character_card__') { cardRow = row; return; }
+        try { await putVal(db, row[0], row[1]); ok++; }
+        catch (e) { failed++; }
+      }, report);
       if (!cardRow) throw new Error('冷存档缺少角色卡，文件可能损坏');
 
       report('正在更新角色列表…');
@@ -767,7 +861,7 @@
       if (!confirm('恢复会用备份覆盖本机同名数据，确定继续？建议先点一次“一键备份”。')) return;
       busy(true); msg('正在恢复…');
       try {
-        const r = await restoreFromFolder();
+        const r = await restoreFromFolder(msg);
         msg(r.ok ? `完成：${r.count} 条已恢复（失败 ${r.failed} 条），来自 ${r.label}\n建议刷新页面确认。` : r.msg, !r.ok);
       } catch (e) { msg('恢复失败：' + e.message, true); }
       finally { busy(false); refreshStatus(); }
@@ -863,7 +957,7 @@
     };
 
     $('rph-coldrs').onclick = async () => {
-      if (!confirm('恢复最近的冷存档？角色卡会加回当前角色列表。\n大聊天解析时页面可能短暂无响应，属正常现象。')) return;
+      if (!confirm('恢复最近的冷存档？角色卡会加回当前角色列表。\n大文件约需 10 秒，期间请稍候。')) return;
       busy(true); msg('正在恢复冷存档…');
       try {
         // 传 msg 作为进度回调，让用户看到「正在解析大记录」而不是以为页面死了

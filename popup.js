@@ -114,8 +114,8 @@ document.addEventListener('DOMContentLoaded', () => {
     refresh();
   };
   $('coldrs').onclick = async () => {
-    if (!confirm('恢复最近的冷存档？角色卡会加回列表。\n大聊天解析时页面可能短暂无响应，请勿关闭页面。')) return;
-    showError(''); $('status').textContent = '正在恢复…（大文件可能需十几秒，请勿关闭页面）';
+    if (!confirm('恢复最近的冷存档？角色卡会加回列表。\n大文件约需 10 秒，期间请稍候。')) return;
+    showError(''); $('status').textContent = '正在恢复…';
     const r = await send({ cmd: 'coldRestore' });
     if (r && r.ok) $('status').textContent = `恢复完成：${r.count} 项${r.failed ? `（失败 ${r.failed} 项）` : ''}，来自 ${r.name}`;
     refresh();
