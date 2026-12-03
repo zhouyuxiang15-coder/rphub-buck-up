@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "RP-Hub 数据保险箱",
-  "version": "2.3.0",
-  "description": "RP-Hub 数据保险箱：一键备份/恢复、备份轮转（留3份）、按角色裁剪聊天、角色冷存档与恢复，流式处理超大记录。",
+  "version": "2.4.0",
+  "description": "RP-Hub 数据保险箱：一键备份/恢复、备份轮转、聊天裁剪（旧对话独立存档）、冷存档点选恢复与删除、裁剪历史合并导出，流式处理超大记录。",
   "background": {
     "service_worker": "background.js"
   },

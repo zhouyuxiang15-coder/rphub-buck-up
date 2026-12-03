@@ -15,6 +15,11 @@
   const KEEP = 3;                       // 备份轮转：保留最近 3 份
   const SCOPED_NAMES = ['chat', 'classic_memories', 'branches'];
   const BACKUP_RE = /^RPHub-\d{8}-\d{6}\.jsonl$/;
+  // 文件命名约定：cold = 冷存档（单角色完整数据），trim = 裁剪片段（被裁掉的头部消息）
+  // uuid 前 8 位固定放在时间戳前，便于按角色精确筛选，不受角色名里的连字符干扰
+  const COLD_RE = /^RPHub-cold-.+-([0-9a-f]{8})-\d{8}-\d{6}\.jsonl$/i;
+  const TRIM_RE = /^RPHub-trim-.+-([0-9a-f]{8})-\d{8}-\d{6}(?:-\d+)?\.jsonl$/i;
+  const HISTORY_RE = /^RPHub-history-.+-([0-9a-f]{8})-\d{8}-\d{6}\.txt$/i;
 
   // 角色列表缓存：聊天数组可达 500MB+，短时间内复用结果，避免反复读取压垮页面
   let roleListCache = null;      // 轻量列表：角色卡 + active 标记
@@ -250,13 +255,38 @@
       throw e;
     }
     for await (const [name, handle] of dirHandle.entries()) {
-      if (BACKUP_RE.test(name) || /^RPHub-cold-/.test(name)) {
+      if (BACKUP_RE.test(name) || COLD_RE.test(name) || TRIM_RE.test(name) || HISTORY_RE.test(name)) {
         let size = 0;
         try { size = (await handle.getFile()).size; } catch (_) { }
         files.push({ name, handle, size });
       }
     }
     return files.sort((a, b) => a.name > b.name ? -1 : a.name < b.name ? 1 : 0);
+  }
+
+  // 按 uuid 前 8 位筛出某个角色的裁剪片段，按文件名升序（即时间先后）返回
+  async function listTrimFiles(dirHandle, uuidTag) {
+    const out = [];
+    for await (const [name, handle] of dirHandle.entries()) {
+      const m = name.match(TRIM_RE);
+      if (!m) continue;
+      if (uuidTag && m[1].toLowerCase() !== String(uuidTag).slice(0, 8).toLowerCase()) continue;
+      let size = 0;
+      try { size = (await handle.getFile()).size; } catch (_) { }
+      out.push({ name, handle, size });
+    }
+    return out.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async function listColdFiles(dirHandle) {
+    const out = [];
+    for await (const [name, handle] of dirHandle.entries()) {
+      if (!COLD_RE.test(name)) continue;
+      let size = 0;
+      try { size = (await handle.getFile()).size; } catch (_) { }
+      out.push({ name, handle, size });
+    }
+    return out.sort((a, b) => b.name.localeCompare(a.name));   // 最新在前
   }
 
   async function rotateBackups(dirHandle) {
@@ -565,30 +595,65 @@
     return ids;
   }
 
-  // 裁剪聊天：先强制全量备份，再把每个 scope 的 chat 截到最近 keepN 条
+  // 裁剪聊天：先强制全量备份，再把「被裁掉的头部」逐条流式写入独立存档，
+  // 最后才把主库 chat 截到最近 keepN 条。
+  // 存档格式与全量备份一致（每行 [scope, message]），可直接复用 streamJsonl 解析。
+  // 顺序至关重要：先落盘存档成功，再改主库；中途失败时主库数据原封不动。
   async function trimChat(uuid, keepN) {
     if (!uuid) throw new Error('没有有效的角色 uuid');
     if (!Number.isInteger(keepN) || keepN < 1) throw new Error('保留条数必须是正整数');
     const dir = await getDirHandle();
     if (!dir) throw new Error('请先设置备份文件夹（裁剪前必须全量备份）');
+    if (!(await ensurePermission(dir, 'readwrite', true))) throw new Error('文件夹权限被拒绝');
     const pre = await backupToFolder({ silent: true });
     if (!pre.ok) throw new Error('裁剪前备份失败：' + pre.msg);
 
     const db = await openDb(MAIN_DB);
     const changes = [];
+    let archive = null;
     try {
+      const chars = await getVal(db, 'rp_hub_characters');
+      const card = Array.isArray(chars) ? chars.find(c => c && c.uuid === uuid) : null;
+      const safe = safeName(card && card.name || '角色');
+      const base = `RPHub-trim-${safe}-${uuid.slice(0, 8)}-${stamp()}`;
+
+      // 同名文件已存在时加序号，保证每次裁剪都是独立存档、绝不覆盖历史
+      const taken = new Set();
+      for await (const [name] of dir.entries()) taken.add(name);
+      let name = base + '.jsonl', seq = 1;
+      while (taken.has(name)) name = `${base}-${++seq}.jsonl`;
+
       const scopes = await scopeIdsFor(db, uuid);
-      for (const scope of scopes) {
-        const key = 'rp_hub_chat_' + scope;
-        const arr = await getVal(db, key);
-        if (Array.isArray(arr) && arr.length > keepN) {
+      const pending = [];
+      const fh = await dir.getFileHandle(name, { create: true });
+      const writable = await fh.createWritable();
+      const emit = makeStreamWriter(writable);
+      try {
+        for (const scope of scopes) {
+          const key = 'rp_hub_chat_' + scope;
+          const arr = await getVal(db, key);
+          if (!Array.isArray(arr) || arr.length <= keepN) continue;
+          const cut = arr.length - keepN;
+          // 逐条写，不 slice 出整个头部数组，避免内存翻倍
+          for (let i = 0; i < cut; i++) pushRecordEmit(emit, scope, arr[i]);
           const trimmed = arr.slice(-keepN);
-          await putVal(db, key, trimmed);
-          changes.push({ scope, before: arr.length, after: trimmed.length });
+          pending.push({ key, value: trimmed });
+          changes.push({ scope, before: arr.length, after: trimmed.length, removed: cut });
         }
+        await emit.flush();
+      } finally { await writable.close(); }
+
+      const totalRemoved = changes.reduce((a, c) => a + c.removed, 0);
+      if (!totalRemoved) {
+        // 没什么可裁的：删掉刚建的空文件，不留垃圾
+        try { await dir.removeEntry(name); } catch (_) { }
+      } else {
+        // 存档已落盘成功，现在才写回主库
+        for (const p of pending) await putVal(db, p.key, p.value);
+        archive = name;
       }
     } finally { db.close(); }
-    return { pre, changes };
+    return { pre, changes, archive };
   }
 
   // 冷存档：把某角色的全部 scoped 数据 + 角色卡导出到独立文件，然后从主库移除
@@ -670,8 +735,9 @@
   }
 
   // 流式恢复：边读边解析边写库，不在内存里堆整个冷存档。
+  // 传入 handle/name 时恢复指定那份，否则兼容旧行为——恢复最新一份。
   // onProgress 用于把「正在解析大记录」等提示实时写回面板，避免用户以为页面死了。
-  async function restoreColdArchive(onProgress) {
+  async function restoreColdArchive({ handle: given, name: givenName, onProgress } = {}) {
     const report = (s) => { try { if (onProgress) onProgress(s); } catch (_) { } };
     // setTimeout(0) 是宏任务，能让浏览器先把进度文字画出来再继续干活
     const yieldUI = () => new Promise(r => setTimeout(r, 0));
@@ -679,11 +745,15 @@
     const dir = await getDirHandle();
     if (!dir) throw new Error('请先设置备份文件夹');
     if (!(await ensurePermission(dir, 'read', true))) throw new Error('文件夹权限被拒绝');
-    let latest = null;
-    for await (const [name, handle] of dir.entries()) {
-      if (/^RPHub-cold-.*\.jsonl$/.test(name) && (!latest || name > latest.name)) latest = { name, handle };
+    let handle = given, name = givenName;
+    if (!handle) {
+      let latest = null;
+      for await (const [n, h] of dir.entries()) {
+        if (COLD_RE.test(n) && (!latest || n > latest.name)) latest = { name: n, handle: h };
+      }
+      if (!latest) throw new Error('文件夹里没有 RPHub-cold-*.jsonl 冷存档');
+      handle = latest.handle; name = latest.name;
     }
-    if (!latest) throw new Error('文件夹里没有 RPHub-cold-*.jsonl 冷存档');
 
     report('打开冷存档…');
     const db = await openDb(MAIN_DB, 1, (d) => {
@@ -692,7 +762,7 @@
     let cardRow = null, ok = 0, failed = 0;
 
     try {
-      await streamJsonl(latest.handle, async (row) => {
+      await streamJsonl(handle, async (row) => {
         if (!Array.isArray(row) || row.length < 2 || typeof row[0] !== 'string') { failed++; return; }
         if (row[0] === '__character_card__') { cardRow = row; return; }
         try { await putVal(db, row[0], row[1]); ok++; }
@@ -708,8 +778,113 @@
       if (existing >= 0) next[existing] = cardRow[1];
       else next.push(cardRow[1]);
       await putVal(db, 'rp_hub_characters', next);
+      // 恢复即“选它来玩”：把刚导回的角色设为当前角色
+      const activeIdx = idxOf(next, cardRow[1] && cardRow[1].uuid);
+      if (activeIdx >= 0) await putVal(db, 'rp_hub_last_active_char', activeIdx);
     } finally { db.close(); }
-    return { name: latest.name, count: ok + 1, failed };
+    invalidateRoles();
+    return { name: name || handle.name, count: ok + 1, failed };
+  }
+
+  // 消息去重键：优先用稳定 id；无 id 的（多数 assistant 消息）用内容哈希兜底
+  function dedupeKey(m) {
+    if (!m || typeof m !== 'object') return null;
+    if (m.id != null) return 'id:' + String(m.id);
+    const s = String(m.role || '') + '\u0000' + String(m.name || '') + '\u0000'
+      + String(m.content != null ? m.content : (m.text != null ? m.text : ''));
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return 'h:' + (h >>> 0) + ':' + s.length;
+  }
+
+  // 合并某角色的全部裁剪片段 + 当前对话，导出为可读文本。
+  // 不写回主库——合并后数据库会重新膨胀，违背瘦身初衷；产物只供回味。
+  async function mergeTrimHistory(uuid, onProgress) {
+    const report = (s) => { try { if (onProgress) onProgress(s); } catch (_) { } };
+    if (!uuid) throw new Error('没有有效的角色 uuid');
+    const dir = await getDirHandle();
+    if (!dir) throw new Error('请先设置备份文件夹');
+    if (!(await ensurePermission(dir, 'readwrite', true))) throw new Error('文件夹权限被拒绝');
+
+    const db0 = await openDb(MAIN_DB);
+    let card = null, scopes = [];
+    try {
+      const chars = await getVal(db0, 'rp_hub_characters');
+      card = Array.isArray(chars) ? chars.find(c => c && c.uuid === uuid) : null;
+      scopes = await scopeIdsFor(db0, uuid);
+    } finally { db0.close(); }
+
+    const trims = await listTrimFiles(dir, uuid);
+    const name = `RPHub-history-${safeName(card && card.name || '角色')}-${uuid.slice(0, 8)}-${stamp()}.txt`;
+    const fh = await dir.getFileHandle(name, { create: true });
+    const writable = await fh.createWritable();
+    const emit = makeStreamWriter(writable, 65536);
+    const seen = new Set();
+    let written = 0, skipped = 0;
+
+    const writeMsg = (m) => {
+      const k = dedupeKey(m);
+      if (!k) return;
+      if (seen.has(k)) { skipped++; return; }
+      seen.add(k);
+      const role = m.role === 'user' ? '主人'
+        : m.role === 'assistant' ? (m.name || '角色')
+          : (m.role || '未知');
+      const content = m.content != null ? m.content : (m.text != null ? m.text : '');
+      emit(`【${role}】\n${content}\n\n`);
+      written++;
+    };
+
+    try {
+      emit(`RP-Hub 对话历史合并导出\n角色：${(card && card.name) || '(已冷存档的角色)'}\n`
+        + `导出时间：${new Date().toLocaleString()}\n来源：${trims.length} 份裁剪存档 + 当前对话（按时间先后拼接，按消息 ID 去重）\n`);
+      emit('='.repeat(48) + '\n\n');
+
+      for (const t of trims) {
+        report(`正在合并：${t.name}`);
+        await streamJsonl(t.handle, (row) => {
+          // 存档每行是 [scope, message]
+          if (Array.isArray(row) && row.length >= 2) writeMsg(row[1]);
+        });
+        await new Promise(r => setTimeout(r, 0));
+      }
+
+      report('正在读取当前对话…');
+      const db = await openDb(MAIN_DB);
+      try {
+        for (const scope of scopes) {
+          const arr = await getVal(db, 'rp_hub_chat_' + scope);
+          if (!Array.isArray(arr)) continue;
+          for (const m of arr) writeMsg(m);
+        }
+      } finally { db.close(); }
+
+      emit(`\n${'='.repeat(48)}\n合计 ${written} 条消息${skipped ? `，去重跳过 ${skipped} 条` : ''}。\n`);
+      await emit.flush();
+    } finally { await writable.close(); }
+    return { name, written, skipped, files: trims.length };
+  }
+
+  // 删除保险箱生成的文件。白名单校验，绝不碰目录里的其他文件。
+  async function deleteArchive(name) {
+    if (!/^RPHub-(cold|trim|history)-/i.test(name) && !BACKUP_RE.test(name)) {
+      throw new Error('拒绝删除非保险箱文件：' + name);
+    }
+    const dir = await getDirHandle();
+    if (!dir) throw new Error('请先设置备份文件夹');
+    if (!(await ensurePermission(dir, 'readwrite', true))) throw new Error('文件夹权限被拒绝');
+    await dir.removeEntry(name);
+    return { ok: true, name };
+  }
+
+  // 批量删除某个角色的全部裁剪片段
+  async function deleteTrimsFor(uuidTag) {
+    const dir = await getDirHandle();
+    if (!dir) throw new Error('请先设置备份文件夹');
+    if (!(await ensurePermission(dir, 'readwrite', true))) throw new Error('文件夹权限被拒绝');
+    const list = await listTrimFiles(dir, uuidTag);
+    for (const f of list) await dir.removeEntry(f.name);
+    return { ok: true, count: list.length, names: list.map(f => f.name) };
   }
 
   // ---------- UI ----------
@@ -745,6 +920,10 @@
       #${PANEL_ID} .flist{font-size:10px;color:#9aa3ab;max-height:150px;overflow:auto;border:1px solid #333a41;border-radius:5px;padding:4px;margin:5px 0}
       #${PANEL_ID} .flist div{display:flex;justify-content:space-between;gap:4px;padding:2px 0;border-bottom:1px solid #2c3238}
       #${PANEL_ID} .flist button{width:auto;margin:0;padding:1px 6px;font-size:10px}
+      #${PANEL_ID} .flist button.danger{background:#6a3232;border-color:#8c3a3a}
+      #${PANEL_ID} .flist button.go{background:#2f6b4f;border-color:#3f8768}
+      #${PANEL_ID} .flist button.merge{background:#5a3f66;border-color:#79548a}
+      #${PANEL_ID} .flist span{word-break:break-all;flex:1;min-width:0}
     `;
     document.head.appendChild(style);
 
@@ -772,13 +951,17 @@
             <button class="mini" id="rph-cold">冷存档当前角色</button>
           </div>
           <button class="mini" id="rph-coldrs">恢复最近冷存档</button>
+          <button class="mini" id="rph-coldmgr">冷存档管理（点选 / 删除）</button>
+          <button class="mini" id="rph-trimmgr">裁剪存档管理（合并 / 删除）</button>
+          <button class="mini" id="rph-merge">合并当前角色历史并导出</button>
+          <div class="flist" id="rph-archivelist" style="display:none"></div>
         </details>
         <details>
           <summary>其他 ▾</summary>
           <button class="mini" id="rph-dl">导出到下载文件夹</button>
           <button class="mini warn" id="rph-auto">自动备份：关闭</button>
         </details>
-        <div class="ft">保留最近 ${KEEP} 份备份，旧备份自动删除。裁剪/归档前强制全量备份。数据含 API 密钥。</div>
+        <div class="ft">全量备份留 ${KEEP} 份并轮转；裁剪存档与冷存档不参与轮转，只能手动删除。裁剪/归档前强制全量备份。数据含 API 密钥。</div>
       </div>`;
     document.body.appendChild(panel);
 
@@ -788,7 +971,8 @@
       el.textContent = text;
       el.className = err ? 'msg err' : 'msg';
     };
-    const ids = ['rph-bk', 'rph-rs', 'rph-files', 'rph-dir', 'rph-roles', 'rph-trim', 'rph-cold', 'rph-coldrs', 'rph-dl'];
+    const ids = ['rph-bk', 'rph-rs', 'rph-files', 'rph-dir', 'rph-roles', 'rph-trim', 'rph-cold',
+      'rph-coldrs', 'rph-coldmgr', 'rph-trimmgr', 'rph-merge', 'rph-dl'];
     const busy = (on) => { ids.forEach((id) => { $(id).disabled = on; }); };
     let roleCache = [];
 
@@ -829,8 +1013,9 @@
           try {
             const list = await listBackupFiles(dir);
             const full = list.filter(f => BACKUP_RE.test(f.name));
-            const cold = list.filter(f => /^RPHub-cold-/.test(f.name));
-            files = `\n备份文件：${full.length} 份（保留 ${KEEP}）· 冷存档：${cold.length} 份`;
+            const cold = list.filter(f => COLD_RE.test(f.name));
+            const trim = list.filter(f => TRIM_RE.test(f.name));
+            files = `\n备份文件：${full.length} 份（保留 ${KEEP}）· 冷存档：${cold.length} 份 · 裁剪存档：${trim.length} 份`;
           } catch (e) {
             // 权限失效单独提示，其余状态照常显示，不再整块标红成英文报错
             permWarn = e.code === 'PERM' ? '\n⚠ 文件夹权限失效，请点“设置 / 更换备份文件夹”重新授权' : `\n⚠ 读取备份目录失败：${e.message}`;
@@ -930,12 +1115,14 @@
       if (raw === null) return;
       const keep = parseInt(raw, 10);
       if (!Number.isInteger(keep) || keep < 1) { msg('保留条数必须是正整数', true); return; }
-      if (!confirm(`确定把「${cur.name}」裁到最近 ${keep} 条？旧对话只存在于备份文件中。`)) return;
+      if (!confirm(`确定把「${cur.name}」裁到最近 ${keep} 条？\n被裁掉的旧对话会单独存成裁剪存档（不参与轮转），之后可在“裁剪存档管理”里合并导出回味。`)) return;
       busy(true); msg('正在裁剪…');
       try {
         const r = await trimChat(cur.uuid, keep);
         const total = r.changes.reduce((a, c) => a + (c.before - c.after), 0);
-        msg(`完成：删除 ${total} 条旧消息，涉及 ${r.changes.length} 个 scope。\n完整备份：${r.pre.name}`);
+        msg(r.archive
+          ? `完成：删除 ${total} 条旧消息，涉及 ${r.changes.length} 个 scope。\n裁剪存档：${r.archive}\n完整备份：${r.pre.name}`
+          : `没有需要裁剪的消息（当前均不超过 ${keep} 条）。`);
         invalidateRoles();
         roleCache = await listRolesLight();   // 轻量刷新，避免刚裁剪完又吞一遍大数组
       } catch (e) { msg('裁剪失败：' + e.message, true); }
@@ -961,12 +1148,118 @@
       busy(true); msg('正在恢复冷存档…');
       try {
         // 传 msg 作为进度回调，让用户看到「正在解析大记录」而不是以为页面死了
-        const r = await restoreColdArchive(msg);
+        const r = await restoreColdArchive({ onProgress: msg });
         msg(`恢复完成：${r.count} 项${r.failed ? `（失败 ${r.failed} 项）` : ''}，来自 ${r.name}\n请刷新页面确认。`);
         invalidateRoles();
         // 只做轻量刷新：listRoles(true) 会强制再读一遍几百 MB 的聊天数组，造成二次卡顿
         roleCache = await listRolesLight();
       } catch (e) { msg('恢复失败：' + e.message, true); }
+      finally { busy(false); refreshStatus(); }
+    };
+
+    // 冷存档列表：每一份都能单独恢复或删除，不再只能恢复最新一份
+    $('rph-coldmgr').onclick = async () => {
+      busy(true); msg('读取冷存档列表…');
+      try {
+        const dir = await getDirHandle();
+        if (!dir) throw new Error('请先设置备份文件夹');
+        const list = await listColdFiles(dir);
+        const box = $('rph-archivelist');
+        box.style.display = 'block';
+        box.innerHTML = list.length ? list.map(f =>
+          `<div><span>${f.name}<br>${(f.size / 1048576).toFixed(2)} MB</span><span>`
+          + `<button class="go" data-restore="${f.name}">恢复</button>`
+          + `<button class="danger" data-del="${f.name}">删除</button></span></div>`
+        ).join('') : '<div>（没有冷存档）</div>';
+        box.querySelectorAll('[data-restore]').forEach(b => {
+          b.onclick = async () => {
+            const n = b.getAttribute('data-restore');
+            if (!confirm(`恢复冷存档「${n}」？\n会覆盖主库里同名角色的数据，建议先点一次“一键备份”。`)) return;
+            busy(true); msg('正在恢复指定冷存档…');
+            try {
+              const f = list.find(x => x.name === n);
+              const r = await restoreColdArchive({ handle: f.handle, name: n, onProgress: msg });
+              msg(`恢复完成：${r.count} 项${r.failed ? `（失败 ${r.failed} 项）` : ''}，来自 ${r.name}\n请刷新页面确认。`);
+              invalidateRoles();
+              roleCache = await listRolesLight();
+            } catch (e) { msg('恢复失败：' + e.message, true); }
+            finally { busy(false); refreshStatus(); }
+          };
+        });
+        box.querySelectorAll('[data-del]').forEach(b => {
+          b.onclick = async () => {
+            const n = b.getAttribute('data-del');
+            if (!confirm(`删除冷存档「${n}」？\n此操作不可撤销，该角色之后将无法再恢复。`)) return;
+            try { await deleteArchive(n); msg('已删除：' + n); b.closest('div').remove(); }
+            catch (e) { msg('删除失败：' + e.message, true); }
+            refreshStatus();
+          };
+        });
+        msg(`共 ${list.length} 份冷存档。点“恢复”会覆盖同名角色数据。`);
+      } catch (e) { msg('列出失败：' + e.message, true); }
+      finally { busy(false); }
+    };
+
+    // 裁剪存档列表：按当前角色筛选，可整批合并导出或整批删除
+    $('rph-trimmgr').onclick = async () => {
+      const cur = await resolveCurrent();
+      if (!cur) { msg('没有找到当前角色。请先在 RP-Hub 里打开一个角色对话。', true); return; }
+      busy(true); msg('读取裁剪存档列表…');
+      try {
+        const dir = await getDirHandle();
+        if (!dir) throw new Error('请先设置备份文件夹');
+        const list = await listTrimFiles(dir, cur.uuid);
+        const box = $('rph-archivelist');
+        box.style.display = 'block';
+        box.innerHTML = `<div style="border-bottom:1px solid #4a525a;padding-bottom:5px;margin-bottom:4px">`
+          + `<button class="merge" data-cmd="mergeall">合并导出全部</button>`
+          + `<button class="danger" data-cmd="delall">删除该角色全部</button></div>`
+          + (list.length ? list.map(f =>
+            `<div><span>${f.name}<br>${(f.size / 1048576).toFixed(2)} MB</span><span>`
+            + `<button class="danger" data-del="${f.name}">删除</button></span></div>`
+          ).join('') : '<div>（该角色暂无裁剪存档）</div>');
+        box.querySelectorAll('[data-del]').forEach(b => {
+          b.onclick = async () => {
+            const n = b.getAttribute('data-del');
+            if (!confirm(`删除裁剪存档「${n}」？\n这段旧对话会永久消失，此操作不可撤销。`)) return;
+            try { await deleteArchive(n); msg('已删除：' + n); b.closest('div').remove(); }
+            catch (e) { msg('删除失败：' + e.message, true); }
+            refreshStatus();
+          };
+        });
+        const batch = box.querySelector('[data-cmd="mergeall"]');
+        batch.onclick = () => $('rph-merge').click();
+        const delAll = box.querySelector('[data-cmd="delall"]');
+        delAll.onclick = async () => {
+          if (!list.length) { msg('没有可删除的裁剪存档'); return; }
+          if (!confirm(`删除「${cur.name}」的全部 ${list.length} 份裁剪存档？\n这些旧对话将永久消失，此操作不可撤销。`)) return;
+          busy(true); msg('正在删除…');
+          try {
+            const r = await deleteTrimsFor(cur.uuid);
+            msg(`已删除 ${r.count} 份裁剪存档。`);
+            $('rph-trimmgr').click();
+          } catch (e) { msg('删除失败：' + e.message, true); }
+          finally { busy(false); refreshStatus(); }
+        };
+        msg(`「${cur.name}」共 ${list.length} 份裁剪存档。合并导出不会写回主库。`);
+      } catch (e) { msg('列出失败：' + e.message, true); }
+      finally { busy(false); }
+    };
+
+    $('rph-merge').onclick = async () => {
+      const cur = await resolveCurrent();
+      if (!cur) { msg('没有找到当前角色。请先在 RP-Hub 里打开一个角色对话。', true); return; }
+      busy(true); msg('正在检查裁剪存档…');
+      try {
+        const dir = await getDirHandle();
+        if (!dir) throw new Error('请先设置备份文件夹');
+        const trims = await listTrimFiles(dir, cur.uuid);
+        if (!trims.length) { msg('该角色还没有裁剪存档，无需合并。', true); return; }
+        if (!confirm(`把「${cur.name}」的 ${trims.length} 份裁剪存档 + 当前对话合并导出为文本？\n只导出不写回主库，可用于细细品味完整历史。`)) return;
+        msg('正在合并导出…');
+        const r = await mergeTrimHistory(cur.uuid, msg);
+        msg(`完成：${r.written} 条消息${r.skipped ? `（去重跳过 ${r.skipped} 条）` : ''}\n文件：${r.name}`);
+      } catch (e) { msg('合并失败：' + e.message, true); }
       finally { busy(false); refreshStatus(); }
     };
 
@@ -1011,13 +1304,14 @@
             const n = await countRecords().catch(() => -1);
             const dir = await getDirHandle().catch(() => null);
             const auto = await new Promise((r) => chrome.storage.local.get(AUTO_KEY, (o) => r(!!o[AUTO_KEY])));
-            let backups = 0, cold = 0;
+            let backups = 0, cold = 0, trims = 0;
             if (dir) {
               const list = await listBackupFiles(dir).catch(() => []);
               backups = list.filter(f => BACKUP_RE.test(f.name)).length;
-              cold = list.filter(f => /^RPHub-cold-/.test(f.name)).length;
+              cold = list.filter(f => COLD_RE.test(f.name)).length;
+              trims = list.filter(f => TRIM_RE.test(f.name)).length;
             }
-            sendResponse({ ok: true, count: n, folder: dir ? dir.name : null, auto, backups, cold });
+            sendResponse({ ok: true, count: n, folder: dir ? dir.name : null, auto, backups, cold, trims });
             break;
           }
           case 'rolesLight': {
@@ -1043,9 +1337,46 @@
             break;
           }
           case 'coldRestore': {
-            const r = await restoreColdArchive();
-            invalidateRoles();
+            let handle = null, name = null;
+            if (message.name) {
+              const dir = await getDirHandle();
+              if (!dir) throw new Error('请先设置备份文件夹');
+              for await (const [n, h] of dir.entries()) {
+                if (n === message.name) { handle = h; name = n; break; }
+              }
+              if (!handle) throw new Error('找不到冷存档：' + message.name);
+            }
+            const r = await restoreColdArchive({ handle, name });
             sendResponse({ ok: true, name: r.name, count: r.count, failed: r.failed });
+            break;
+          }
+          case 'coldList': {
+            const dir = await getDirHandle();
+            if (!dir) throw new Error('请先设置备份文件夹');
+            const list = await listColdFiles(dir);
+            sendResponse({ ok: true, list: list.map(f => ({ name: f.name, size: f.size })) });
+            break;
+          }
+          case 'trimList': {
+            const dir = await getDirHandle();
+            if (!dir) throw new Error('请先设置备份文件夹');
+            const list = await listTrimFiles(dir, message.uuid);
+            sendResponse({ ok: true, list: list.map(f => ({ name: f.name, size: f.size })) });
+            break;
+          }
+          case 'archiveDelete': {
+            const r = await deleteArchive(message.name);
+            sendResponse(r);
+            break;
+          }
+          case 'trimsDeleteAll': {
+            const r = await deleteTrimsFor(message.uuid);
+            sendResponse(r);
+            break;
+          }
+          case 'mergeHistory': {
+            const r = await mergeTrimHistory(message.uuid);
+            sendResponse({ ok: true, ...r });
             break;
           }
           case 'backup': { sendResponse(await backupToFolder()); break; }

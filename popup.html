@@ -23,6 +23,13 @@
   .err{color:#b3261e}
   #rolelist{font-size:11px;max-height:180px;overflow:auto;border:1px solid #e5ded7;border-radius:6px;padding:4px;margin:6px 0;display:none}
   #rolelist div{padding:3px 4px;border-bottom:1px solid #eee}
+  #archivelist{font-size:11px;max-height:190px;overflow:auto;border:1px solid #e5ded7;border-radius:6px;padding:4px;margin:6px 0;display:none}
+  #archivelist div{padding:3px 4px;border-bottom:1px solid #eee;display:flex;justify-content:space-between;gap:6px;align-items:center}
+  #archivelist span{word-break:break-all;flex:1;min-width:0}
+  #archivelist button{flex:0 0 auto;font-size:10px;padding:2px 6px;margin:1px}
+  #archivelist button.danger{background:#8c3a3a;border-color:#8c3a3a;color:#fff}
+  #archivelist button.go{background:#2f6b4f;border-color:#2f6b4f;color:#fff}
+  #archivelist button.merge{background:#5a3f66;border-color:#5a3f66;color:#fff}
 </style>
 </head>
 <body>
@@ -36,7 +43,9 @@
     <div class="row"><button id="roles">查看角色 / 对话数</button></div>
     <div id="rolelist"></div>
     <div class="row"><button id="trim">裁剪当前角色</button><button id="cold">冷存档当前角色</button></div>
-    <div class="row"><button id="coldrs">恢复最近冷存档</button></div>
+    <div class="row"><button id="coldrs">恢复最近冷存档</button><button id="merge">合并导出历史</button></div>
+    <div class="row"><button id="coldmgr">冷存档管理</button><button id="trimmgr">裁剪存档管理</button></div>
+    <div id="archivelist"></div>
   </details>
   <div class="note">
     顶部两个按钮互斥切换：<b>↩ RP-Hub 正页</b> 与 <b>▤ 404 工作页</b>，打开一个会自动关闭另一个。冷存档请用 404 工作页；完成后点“↩ RP-Hub 正页”即可自动关掉工作页回去。自动保留最近 3 份备份，旧备份自动删除。
